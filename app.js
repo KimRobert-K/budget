@@ -1,0 +1,853 @@
+/*
+ * Family Budget: the app on the phone. Keeps what's on screen (state), puts
+ * views.js's HTML on the page, and handles taps. Talks to the script only
+ * through api.js, and does no math of its own (that's logic.js).
+ *
+ * Saved on the phone (localStorage):
+ *   budget.config        the web app address, and once signed in, either the person's name and
+ *                        the pass the script gave this phone (never the password), or with
+ *                        Sign in with Google: the app's Google ID, the email, and Google's
+ *                        signed note (good for about an hour, renewed quietly)
+ *   budget.google        the one time codes for a Google sign in that is under way
+ *   budget.startDay      the day each budget month starts, so the right month opens with no signal
+ *   budget.month.<key>   the last answer for each month, shown when there's no signal
+ */
+(function (root) {
+  'use strict';
+  const L = root.BudgetLogic;
+  const V = root.BudgetViews;
+  const A = root.BudgetApi;
+  const VERSION = '0.1.0';
+  const CONFIG_KEY = 'budget.config';
+  const START_KEY = 'budget.startDay';
+  const MONTH_PREFIX = 'budget.month.';
+  const GOOGLE_KEY = 'budget.google';
+  // Ask Google for a fresh note when the one in hand has less than this left.
+  const RENEW_BEFORE_MS = 5 * 60000;
+
+  /** A form field's value by name. form.elements, not form.name, so a field called
+   *  'action' or 'submit' can never hide the form's own properties. */
+  function val(form, name) {
+    const el = form.elements.namedItem(name);
+    return el ? el.value : '';
+  }
+
+  function start(opts = {}) {
+    const doc = opts.document || root.document;
+    const storage = opts.storage || root.localStorage;
+    const now = opts.now || (() => new Date());
+    const fetchFn = opts.fetch || (root.fetch ? root.fetch.bind(root) : null);
+    const signedIn = (c) => !!(c && c.url && (c.pass || c.idToken));
+    const usesGoogle = (c) => !!(c && c.clientId);
+    const loc = opts.location || root.location;
+    const goTo = opts.navigate || ((u) => loc.assign(u));
+    const later = opts.setTimeout || root.setTimeout;
+    const notLater = opts.clearTimeout || root.clearTimeout;
+    const slowAfterMs = opts.slowAfterMs === undefined ? 5000 : opts.slowAfterMs;
+    const timeoutMs = opts.timeoutMs || 15000;
+    const app = doc.getElementById('app');
+    let pending = 0;
+    let waiters = [];
+
+    const read = (k, fallback) => {
+      try { const v = storage.getItem(k); return v === null ? fallback : JSON.parse(v); } catch (e) { return fallback; }
+    };
+    const write = (k, v) => { try { storage.setItem(k, JSON.stringify(v)); } catch (e) { /* phone storage full; the app still works */ } };
+
+    const today = L.todayIso(now());
+    const startDay = read(START_KEY, 1);
+    const state = {
+      version: VERSION,
+      config: read(CONFIG_KEY, null),
+      tab: 'budgets',
+      today,
+      startDay,
+      month: L.periodKey(today, startDay),
+      data: null, loading: false, banner: null, toast: null, busy: false, slow: false,
+      filter: '', sortView: 'one', unsorted: null,
+      review: null, reviewCount: 0, reviewOpen: null, ignoreActions: null,
+      settingsPage: '', formError: '',
+      budgetDraft: null, storeKey: null, storeEdit: null, storeSearch: '', keywords: null, ignore: null, cardFile: null,
+      picker: null, dialog: null, highlight: null, lastAdded: null,
+    };
+
+    let api = signedIn(state.config) ? makeApi(state.config) : null;
+    function makeApi(config) {
+      return A.createApi({ url: config.url, pass: config.clientId ? undefined : config.pass, idToken: config.clientId ? config.idToken : undefined, fetchFn, timeoutMs });
+    }
+
+    function render() {
+      app.innerHTML = V.page(state);
+      if (state.highlight && state.tab === 'purchases') {
+        const row = app.querySelector('.tx.hl');
+        if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
+      }
+    }
+
+    /**
+     * Runs one piece of work, keeps count so tests (and the busy spinner) know when it's done.
+     * After 5 seconds the spinner adds "Still working" so a slow Sheet doesn't look frozen.
+     */
+    let slowTimer = null;
+    async function work(fn, { spinner = true } = {}) {
+      pending++;
+      if (spinner) {
+        state.busy = true;
+        if (!slowTimer && later && slowAfterMs > 0) slowTimer = later(() => { slowTimer = null; if (state.busy) { state.slow = true; render(); } }, slowAfterMs);
+        render();
+      }
+      try { await fn(); } catch (err) { showError(err); } finally {
+        pending--;
+        if (!pending) {
+          state.busy = false; state.slow = false;
+          if (slowTimer && notLater) { notLater(slowTimer); slowTimer = null; }
+          render();
+          const w = waiters; waiters = []; w.forEach((f) => f());
+        } else render();
+      }
+    }
+    const idle = () => (pending ? new Promise((r) => waiters.push(r)) : Promise.resolve());
+
+    function showError(err) {
+      const kind = err && err.kind;
+      if (kind === 'auth') {
+        signOutHere();
+        state.formError = err.message;
+      } else if (kind === 'offline' || kind === 'timeout') {
+        state.toast = err.message === A.MESSAGES.offline ? 'No connection, so nothing was saved. Try again when you have signal.' : err.message;
+      } else {
+        state.toast = (err && err.message) || 'Something went wrong.';
+      }
+    }
+
+    /* ---------------- loading ---------------- */
+
+    function cachedMonth(key) { return read(MONTH_PREFIX + key, null); }
+
+    async function loadMonth() {
+      const key = state.month;
+      const saved = cachedMonth(key);
+      state.data = saved ? saved.data : null;
+      state.loading = true;
+      render();
+      try {
+        const data = await api.call('month', { month: key });
+        if (state.month !== key) return; // moved on to another month meanwhile
+        state.data = data;
+        state.lastAdded = data.lastAdded || state.lastAdded;
+        state.banner = null;
+        write(MONTH_PREFIX + key, { data, savedAt: now().toISOString() });
+        if (data.period && data.period.startDay !== state.startDay) {
+          state.startDay = data.period.startDay;
+          write(START_KEY, state.startDay);
+        }
+      } catch (err) {
+        if (err.kind === 'offline' || err.kind === 'timeout') {
+          const why = err.kind === 'timeout' ? 'The Sheet took more than 15 seconds to answer.' : 'No connection.';
+          state.banner = saved
+            ? { kind: 'offline', text: why + ' Showing the copy saved ' + L.dateLabel(L.todayIso(new Date(saved.savedAt)), state.today).toLowerCase() + '. Changes need signal.' }
+            : { kind: 'offline', text: why + ' Nothing is saved on this phone for this month yet.' };
+        } else throw err;
+      } finally {
+        state.loading = false;
+      }
+    }
+
+    async function loadReview() {
+      try {
+        const r = await api.call('review');
+        state.review = r.rows;
+        state.reviewCount = r.rows.length;
+      } catch (err) {
+        if (err.kind !== 'offline' && err.kind !== 'timeout') throw err;
+      }
+    }
+
+    async function loadEverything() {
+      await loadMonth();
+      await loadReview();
+    }
+
+    async function refreshAfterChange() {
+      await loadMonth();
+      if (state.unsorted) state.unsorted = await api.call('unsorted');
+    }
+
+    /* ---------------- taps ---------------- */
+
+    const actions = {
+      tab(el) {
+        state.tab = el.dataset.tab;
+        state.picker = null;
+        if (state.tab === 'settings') state.settingsPage = '';
+        if (state.tab === 'purchases' && el.dataset.keepFilter !== '1') state.filter = state.filter || '';
+        if (state.tab === 'review') return work(loadReview);
+        if (state.tab === 'sort' && state.sortView === 'stores' && !state.unsorted) return work(async () => { state.unsorted = await api.call('unsorted'); });
+        render();
+      },
+      month(el) {
+        state.month = L.shiftMonth(state.month, Number(el.dataset.step));
+        return work(loadMonth, { spinner: false });
+      },
+      refresh() { return work(loadEverything); }, // "Try again" after a failed load
+      filter(el) { state.filter = el.dataset.category; state.tab = 'purchases'; render(); },
+      sortView(el) {
+        state.sortView = el.dataset.view;
+        if (state.sortView === 'stores') return work(async () => { state.unsorted = await api.call('unsorted'); });
+        render();
+      },
+      loadUnsorted() { return work(async () => { state.unsorted = await api.call('unsorted'); }); },
+      loadReview() { return work(loadReview); },
+
+      pick(el) {
+        const t = state.data.transactions.find((x) => x.id === el.dataset.id);
+        if (!t) return;
+        const info = t.picker || { store: t.suggestion, known: false, ask: false, suggest: '', allowed: [] };
+        const chosen = t.category || info.suggest || '';
+        state.picker = {
+          mode: 'purchase', id: t.id, info, current: t.category,
+          title: t.merchant, subtitle: L.money(t.amount) + ' · ' + L.dateLabel(t.date, state.today),
+          categories: state.data.categories, chosen,
+          showAll: !!(info.allowed.length && chosen && info.allowed.indexOf(chosen) < 0),
+          choice: 'once', storeText: info.store, ticked: info.allowed.length ? info.allowed.slice() : (chosen ? [chosen] : []), error: '',
+        };
+        render();
+      },
+      pickStore(el) {
+        const g = state.unsorted.stores[Number(el.dataset.index)];
+        const info = g.picker;
+        state.picker = {
+          mode: 'store', group: g, info, current: '',
+          title: g.match, subtitle: g.count + (g.count === 1 ? ' purchase, ' : ' purchases, ') + L.money(g.total),
+          categories: state.unsorted.categories, chosen: info.suggest || '',
+          showAll: false, choice: 'once', storeText: info.store, ticked: info.allowed.length ? info.allowed.slice() : (info.suggest ? [info.suggest] : []), error: '',
+        };
+        render();
+      },
+      choose(el) {
+        syncPicker();
+        const p = state.picker;
+        p.chosen = el.dataset.category;
+        if (p.chosen && p.ticked.indexOf(p.chosen) < 0 && p.choice === 'ask') p.ticked.push(p.chosen);
+        render();
+      },
+      showAll() { syncPicker(); state.picker.showAll = !state.picker.showAll; render(); },
+      closePicker() { state.picker = null; render(); },
+      savePick() {
+        syncPicker();
+        const p = state.picker;
+        p.error = '';
+        if (p.choice !== 'once' && !p.chosen) { p.error = 'Pick a category first.'; return render(); }
+        if (p.mode === 'store' && !p.chosen) { p.error = 'Pick a category first.'; return render(); }
+        if (p.mode === 'purchase' && p.chosen === p.current && p.choice === 'once') { state.picker = null; return render(); }
+        return work(async () => {
+          let r;
+          if (p.mode === 'purchase') {
+            const body = { id: p.id, category: p.chosen, choice: p.choice };
+            if (p.choice !== 'once') body.store = p.info.known && !p.info.ask ? p.info.store : p.storeText;
+            if (p.choice === 'ask') body.allowed = orderLike(p.ticked, p.categories);
+            r = await api.call('setCategory', body);
+            state.toast = pickToast(p, r.alsoUpdated);
+            if (r.sorted && r.sorted.length) showSorted(state.toast, r.sorted, r.alsoUpdated, true);
+          } else {
+            const body = { store: p.choice === 'always' ? p.storeText : p.group.match, category: p.chosen, choice: p.choice };
+            if (p.choice === 'ask') body.allowed = orderLike(p.ticked, p.categories);
+            r = await api.call('assignStore', body);
+            state.toast = 'Sorted ' + r.updated + (r.updated === 1 ? ' purchase' : ' purchases') + ' as ' + p.chosen + '.';
+            if (r.sorted && r.sorted.length) showSorted(state.toast, r.sorted, r.updated, false);
+          }
+          state.picker = null;
+          if (state.dialog && state.dialog.kind === 'sorted') state.toast = null; // the list says it
+          await refreshAfterChange();
+        }).then(() => {
+          // If the save failed, show why inside the picker, which is still open.
+          if (state.picker && state.toast) { state.picker.error = state.toast; state.toast = null; render(); }
+        });
+      },
+
+      reviewForm(el) {
+        const same = state.reviewOpen && state.reviewOpen.id === el.dataset.id && state.reviewOpen.form === el.dataset.form;
+        state.reviewOpen = same ? null : { id: el.dataset.id, form: el.dataset.form };
+        if (!state.ignoreActions) return work(async () => { state.ignoreActions = (await api.call('ignoreList')).actions; });
+        render();
+      },
+      reviewDone(el) {
+        return work(async () => {
+          await api.call('reviewDone', { id: el.dataset.id });
+          state.toast = 'Cleared. The email is still in Gmail.';
+          await loadReview();
+        });
+      },
+
+      settingsPage(el) {
+        state.settingsPage = el.dataset.page;
+        state.formError = '';
+        state.banner = state.banner && state.banner.kind === 'offline' ? state.banner : null;
+        const loaders = {
+          budgetsEdit: loadBudgets,
+          storeKey: async () => { state.storeKey = (await api.call('storeKey')).rows; },
+          keywords: async () => { state.keywords = (await api.call('keywords')).rows; },
+          ignore: async () => { state.ignore = await api.call('ignoreList'); },
+          monthStart: async () => { state.startDay = (await api.call('settings')).monthStartDay; write(START_KEY, state.startDay); },
+        };
+        if (loaders[state.settingsPage]) return work(loaders[state.settingsPage]);
+        render();
+      },
+      loadBudgets() { return work(loadBudgets); },
+      loadStoreKey() { return work(async () => { state.storeKey = (await api.call('storeKey')).rows; }); },
+      loadKeywords() { return work(async () => { state.keywords = (await api.call('keywords')).rows; }); },
+      loadIgnore() { return work(async () => { state.ignore = await api.call('ignoreList'); }); },
+
+      addBudgetRow() { syncBudgets(); state.budgetDraft.rows.push({ category: '', budget: null }); render(); },
+      removeBudgetRow(el) { syncBudgets(); state.budgetDraft.rows.splice(Number(el.dataset.row), 1); render(); },
+
+      editStore(el) {
+        state.storeEdit = state.storeEdit && state.storeEdit.store === el.dataset.store ? null : { store: el.dataset.store };
+        render();
+      },
+      deleteStore(el) {
+        const store = el.dataset.store;
+        confirm('Remove ' + store.replace(/^\^/, '') + '?', 'Its purchases keep their categories. New purchases from it will wait for you.', 'Remove', true, () => work(async () => {
+          await api.call('deleteStore', { store });
+          state.storeEdit = null;
+          state.storeKey = (await api.call('storeKey')).rows;
+        }));
+      },
+      deleteKeyword(el) {
+        return work(async () => {
+          await api.call('deleteKeyword', { word: el.dataset.word });
+          state.keywords = (await api.call('keywords')).rows;
+        });
+      },
+      deleteIgnore(el) {
+        const text = el.dataset.text;
+        confirm('Remove this rule?', 'Emails like "' + text + '" will come to Review again.', 'Remove', true, () => work(async () => {
+          await api.call('deleteIgnore', { text });
+          state.ignore = await api.call('ignoreList');
+        }));
+      },
+      importFile() {
+        const rows = state.cardFile.rows;
+        return work(async () => {
+          const r = await api.call('importRows', { rows });
+          state.toast = 'Added ' + r.added + '. Skipped ' + (r.skippedExisting + r.skippedEmail) + ' already in the Sheet.' + (r.categorized ? ' ' + r.categorized + ' sorted by the Store Key.' : '');
+          state.cardFile = null;
+          await loadMonth();
+        });
+      },
+      sync() { return work(lookForNew); },
+      signOut() {
+        const again = usesGoogle(state.config) ? 'it needs Sign in with Google again' : 'it needs the name and password again';
+        confirm('Sign out of this phone?', 'The saved months are removed from this phone, and ' + again + '. Nothing in the Sheet changes.', 'Sign out', true, () => work(async () => {
+          try { await api.call('signOut'); } catch (err) { /* signed out here anyway */ }
+          signOutHere();
+        }));
+      },
+      changeLink() { state.config = null; write(CONFIG_KEY, null); state.formError = ''; render(); },
+      googleSignIn() { startGoogle(false); },
+      showPurchase(el) {
+        const id = el.dataset.id, date = el.dataset.date;
+        state.dialog = null;
+        state.tab = 'purchases';
+        state.filter = '';
+        state.highlight = id;
+        const key = date ? L.periodKey(date, state.startDay) : state.month;
+        if (key !== state.month || !state.data) { state.month = key; return work(loadMonth, { spinner: false }); }
+        render();
+      },
+      budgetsTakeNew() {
+        const d = state.dialog;
+        state.dialog = null;
+        state.budgetDraft = draftFrom(d.version, d.rows);
+        state.toast = 'Showing the new list. Make your change again if you still want it.';
+        render();
+      },
+      budgetsSaveAnyway() {
+        const d = state.dialog;
+        state.dialog = null;
+        state.budgetDraft.version = d.version;
+        return saveBudgets(d.list, d.removals);
+      },
+      closeDialog() { state.dialog = null; render(); },
+      confirmDialog() { const d = state.dialog; state.dialog = null; render(); return d.onOk(); },
+    };
+
+    function confirm(title, text, ok, danger, onOk) {
+      state.dialog = { kind: 'confirm', title, text, ok, danger, onOk };
+      render();
+    }
+
+    /** A popup listing each purchase a save sorted, each one a link to it. */
+    function showSorted(text, list, count, too) {
+      state.dialog = { kind: 'sorted', text, list, too, more: Math.max(0, count - list.length) };
+    }
+
+    function draftFrom(version, rows) {
+      const copy = rows.map((b) => ({ category: b.category, budget: b.budget }));
+      return { version, base: copy, rows: rows.map((b) => ({ category: b.category, budget: b.budget, from: b.category })) };
+    }
+
+    function pickToast(p, also) {
+      if (p.chosen === '') return 'Category cleared. It is waiting in To sort again.';
+      let s = 'Saved as ' + p.chosen + '.';
+      if (p.choice === 'always') s += ' ' + p.storeText + ' will always go there' + (also ? ', and ' + also + ' more waiting ' + (also === 1 ? 'purchase was' : 'purchases were') + ' sorted.' : '.');
+      if (p.choice === 'ask') s += ' The app will ask each time for ' + p.storeText + '.';
+      return s;
+    }
+
+    const orderLike = (picked, all) => all.filter((c) => picked.indexOf(c) >= 0);
+
+    function syncPicker() {
+      const p = state.picker;
+      if (!p) return;
+      const input = app.querySelector('[data-field="storeText"]');
+      if (input) p.storeText = input.value.trim();
+    }
+
+    async function loadBudgets() {
+      const r = await api.call('budgets');
+      state.budgetDraft = draftFrom(r.version, r.rows);
+    }
+
+    function syncBudgets() {
+      const rows = app.querySelectorAll('.budget-row');
+      if (!rows.length || !state.budgetDraft) return;
+      rows.forEach((el) => {
+        const r = state.budgetDraft.rows[Number(el.dataset.row)];
+        r.category = el.querySelector('[name="category"]').value;
+        r.budget = el.querySelector('[name="budget"]').value;
+      });
+    }
+
+    /** Drops this phone's pass (or Google note) and saved months, and keeps the address so signing in again is quick. */
+    function signOutHere() {
+      clearMonthCache();
+      const c = state.config || {};
+      if (c.url && usesGoogle(c)) state.config = { url: c.url, clientId: c.clientId, email: c.email || '' };
+      else state.config = c.url ? { url: c.url, name: c.name || '' } : null;
+      write(CONFIG_KEY, state.config);
+      api = null; state.data = null; state.review = null; state.reviewCount = 0; state.unsorted = null;
+      state.picker = null; state.dialog = null;
+      state.tab = 'budgets'; state.settingsPage = ''; state.banner = null;
+    }
+
+    function clearMonthCache() {
+      const keys = [];
+      for (let i = 0; i < storage.length; i++) keys.push(storage.key(i));
+      keys.filter((k) => k && k.indexOf(MONTH_PREFIX) === 0).forEach((k) => storage.removeItem(k));
+    }
+
+    /* ---------------- forms ---------------- */
+
+    const forms = {
+      signIn(form) {
+        let url = state.config && state.config.url;
+        if (!url) {
+          // The phone setup link (or just the web app address) from the Budget menu.
+          const text = val(form, 'url').trim();
+          const link = text.indexOf('#') >= 0 ? L.readSetupHash(text.slice(text.indexOf('#'))) : null;
+          if (text.indexOf('#') >= 0 && !link) { state.formError = 'That setup link is not complete. Copy the whole link again.'; return render(); }
+          const checked = link ? { ok: true, url: link.url } : L.checkApiUrl(text);
+          if (!checked.ok) { state.formError = text ? checked.error : 'Paste the phone setup link first.'; return render(); }
+          url = checked.url;
+          if (link && link.clientId) {
+            // This budget uses Sign in with Google: keep the link, then show Google's button.
+            state.config = { url, clientId: link.clientId };
+            write(CONFIG_KEY, state.config);
+            state.formError = '';
+            return render();
+          }
+        }
+        const name = val(form, 'name').trim(), password = val(form, 'password');
+        if (!form.elements.namedItem('name')) {
+          // Only the link was asked for: now ask for the name and password.
+          state.config = { url, name: '' }; write(CONFIG_KEY, state.config); state.formError = ''; return render();
+        }
+        if (!name || !password) { state.formError = 'Type your name and password.'; state.config = { url, name }; return render(); }
+        return signIn(url, name, password);
+      },
+      budgets() {
+        syncBudgets();
+        const list = [];
+        for (const r of state.budgetDraft.rows) {
+          const name = String(r.category || '').trim();
+          if (!name) continue; // an empty row is left out
+          const raw = String(r.budget === null || r.budget === undefined ? '' : r.budget).trim();
+          const amount = raw === '' ? null : L.parseMoney(raw);
+          if (raw !== '' && (amount === null || amount < 0)) { state.toast = 'Check the amount for ' + name + '.'; return render(); }
+          const row = { category: name, budget: amount };
+          if (r.from) row.from = r.from;
+          list.push(row);
+        }
+        return saveBudgets(list, undefined);
+      },
+      removals(form) {
+        const d = state.dialog;
+        const removals = {};
+        for (let i = 0; i < d.inUse.length; i++) {
+          const u = d.inUse[i];
+          const how = form.querySelector(`[name="how${i}"]:checked`);
+          const to = form.querySelector(`[name="to${i}"]`).value;
+          const box = form.querySelector(`[name="budget${i}"]`);
+          d.answers[u.category] = { how: how && how.value, to, moveBudget: !!(box && box.checked) };
+          if (!how) { d.error = 'Pick what happens to the purchases in ' + u.category + '.'; return render(); }
+          if (how.value === 'move' && !to) { d.error = 'Pick a category to move ' + u.category + ' into.'; return render(); }
+          removals[u.category] = how.value === 'move' ? { to, moveBudget: false } : '';
+        }
+        // Moving purchases gets a second look: how many, how much, from where to where.
+        const moves = d.inUse.filter((u) => removals[u.category]).map((u) => ({
+          from: u.category, to: removals[u.category].to, purchases: u.purchases, total: u.total, budget: u.budget,
+        }));
+        if (moves.length) {
+          state.dialog = { kind: 'moveConfirm', moves, list: d.list, removals, back: d };
+          return render();
+        }
+        state.dialog = null;
+        return saveBudgets(d.list, removals);
+      },
+      moveConfirm(form) {
+        const d = state.dialog;
+        d.moves.forEach((m, i) => {
+          const box = form.querySelector(`[name="addBudget${i}"]`);
+          d.removals[m.from] = { to: m.to, moveBudget: !!(box && box.checked) };
+        });
+        state.dialog = null;
+        return saveBudgets(d.list, d.removals);
+      },
+      monthStart(form) {
+        const day = Number(val(form, 'day'));
+        return work(async () => {
+          const r = await api.call('setMonthStart', { day });
+          state.startDay = r.monthStartDay;
+          write(START_KEY, state.startDay);
+          clearMonthCache();
+          state.month = L.periodKey(state.today, state.startDay);
+          state.toast = 'Each month now starts on the ' + V.ordinal(state.startDay) + '.';
+          await loadMonth();
+        });
+      },
+      allowed(form) {
+        const store = form.dataset.store;
+        const allowed = Array.from(form.querySelectorAll('[name="allowed"]:checked')).map((b) => b.value);
+        return work(async () => {
+          await api.call('setAllowed', { store, allowed });
+          state.storeEdit = null;
+          state.storeKey = (await api.call('storeKey')).rows;
+          state.toast = 'Saved.';
+        });
+      },
+      keyword(form) {
+        const word = val(form, 'word'), category = val(form, 'category');
+        return work(async () => {
+          await api.call('saveKeyword', { word, category });
+          state.keywords = (await api.call('keywords')).rows;
+          state.toast = 'Saved.';
+        });
+      },
+      ignore(form) {
+        const text = val(form, 'text'), whatToDo = val(form, 'whatToDo');
+        return work(async () => {
+          const r = await api.call('saveIgnore', { text, whatToDo });
+          state.ignore = await api.call('ignoreList');
+          state.toast = 'Saved.' + (r.handled ? ' ' + r.handled + ' waiting in Review handled too.' : '');
+        });
+      },
+      reviewIgnore(form) {
+        const id = form.dataset.id, text = val(form, 'text'), whatToDo = val(form, 'whatToDo');
+        return work(async () => {
+          const r = await api.call('reviewIgnore', { id, text, whatToDo });
+          state.reviewOpen = null;
+          state.toast = 'Rule saved. ' + r.handled + (r.handled === 1 ? ' email' : ' emails') + ' handled.';
+          await loadReview();
+        });
+      },
+      reviewAdd(form) {
+        const amount = L.parseMoney(val(form, 'amount'));
+        const body = { id: form.dataset.id, amount, store: val(form, 'store'), date: val(form, 'date'), category: val(form, 'category') };
+        if (amount === null || amount <= 0) { state.toast = 'Type the amount, like 24.99.'; return render(); }
+        return work(async () => {
+          await api.call('reviewAdd', body);
+          state.reviewOpen = null;
+          state.toast = 'Added. The email moved to Budget/Missed alert in Gmail.';
+          await loadReview();
+          await loadMonth();
+        });
+      },
+    };
+
+    function saveBudgets(list, removals) {
+      return work(async () => {
+        const body = { budgets: list, basedOn: state.budgetDraft.version };
+        if (removals) body.removals = removals;
+        const r = await api.call('saveBudgets', body);
+        if (r.changed) {
+          // Someone changed the list (the other phone, or the Sheet) since this phone opened it.
+          state.dialog = {
+            kind: 'budgetsChanged', version: r.version, rows: r.rows, list, removals,
+            changes: L.budgetChanges(state.budgetDraft.base, r.rows),
+          };
+          return;
+        }
+        if (r.needsChoice) {
+          state.dialog = { kind: 'removals', inUse: r.inUse, keep: list.map((b) => b.category), list, answers: {}, error: '' };
+          return;
+        }
+        state.toast = 'Saved.' + r.removed.map((x) => ' ' + x.category + ' removed' + (x.moveTo ? ', ' + x.purchases + ' moved to ' + x.moveTo : x.purchases ? ', ' + x.purchases + ' now waiting' : '') + (x.budgetMoved ? ' with its budget' : '') + '.').join('');
+        await loadBudgets();
+        await loadMonth();
+      });
+    }
+
+    function signIn(url, name, password) {
+      const trial = A.createApi({ url, fetchFn, timeoutMs });
+      state.config = { url, name };
+      return work(async () => {
+        let r;
+        try {
+          r = await trial.signIn(name, password);
+        } catch (err) {
+          state.formError = err.kind === 'offline' ? 'No connection. Try again when you have signal.' : err.message;
+          return;
+        }
+        state.config = { url, name: r.name, pass: r.pass };
+        api = makeApi(state.config);
+        write(CONFIG_KEY, state.config);
+        state.formError = '';
+        state.banner = null;
+        state.tab = 'budgets'; state.settingsPage = '';
+        state.toast = 'Signed in as ' + r.name + '.';
+        await loadEverything();
+      });
+    }
+
+    /* ---------------- Sign in with Google ---------------- */
+
+    /** This page's own address, which Google sends the phone back to. */
+    const pageAddress = () => (loc ? loc.origin + loc.pathname : '');
+
+    /** Sends the phone to Google's sign in page. quiet: renew without showing anything. */
+    function startGoogle(quiet) {
+      const c = state.config;
+      if (!usesGoogle(c)) return;
+      const codes = { state: L.randomCode(root.crypto), nonce: L.randomCode(root.crypto), quiet: !!quiet };
+      write(GOOGLE_KEY, codes);
+      goTo(L.googleSignInUrl({ clientId: c.clientId, redirectUri: pageAddress(), state: codes.state, nonce: codes.nonce, email: c.email, quiet }));
+    }
+
+    /** Google sent the phone back here. Keeps the note if it is the answer to this phone's own ask. */
+    function finishGoogle(back) {
+      const codes = read(GOOGLE_KEY, null);
+      try { storage.removeItem(GOOGLE_KEY); } catch (e) { /* nothing saved */ }
+      const c = state.config;
+      if (!usesGoogle(c) || !codes || back.state !== codes.state) {
+        state.formError = 'That sign in did not finish. Tap Sign in with Google to try again.';
+        return false;
+      }
+      if (back.error) {
+        if (codes.quiet) state.formError = 'Your Google sign in ran out. Tap Sign in with Google to keep going.';
+        else state.formError = back.error === 'access_denied' ? 'Sign in was cancelled.' : 'Google could not sign you in just now. Try again.';
+        // The old note is no good now: back to the sign in screen.
+        signOutHere();
+        return false;
+      }
+      const claims = L.decodeIdToken(back.idToken);
+      if (!claims || claims.nonce !== codes.nonce || claims.aud !== c.clientId || !claims.email) {
+        state.formError = 'That sign in did not finish. Tap Sign in with Google to try again.';
+        return false;
+      }
+      const switched = c.email && String(c.email).toLowerCase() !== String(claims.email).toLowerCase();
+      if (switched) clearMonthCache(); // another person's months never show
+      state.config = { url: c.url, clientId: c.clientId, email: claims.email, idToken: back.idToken, expiresAt: Number(claims.exp) * 1000, receivedAt: now().getTime() };
+      write(CONFIG_KEY, state.config);
+      state.formError = '';
+      if (!codes.quiet) state.toast = 'Signed in as ' + claims.email + '.';
+      return true;
+    }
+
+    /** True when Google's note runs out soon, so the phone should ask for a fresh one. */
+    function needsRenewal() {
+      const c = state.config;
+      if (!usesGoogle(c) || !c.idToken) return false;
+      const t = now().getTime();
+      // Never twice within 10 minutes, so a phone whose clock is off can't keep going back to Google.
+      if (c.receivedAt && t - c.receivedAt < 10 * 60000) return false;
+      return !c.expiresAt || c.expiresAt - t < RENEW_BEFORE_MS;
+    }
+
+    /** Renews Google's note quietly when the app opens or comes back on screen, but never in the middle of something. */
+    function renewIfDue() {
+      if (!needsRenewal() || pending || state.picker || state.dialog) return false;
+      startGoogle(true);
+      return true;
+    }
+
+    const foundText = (r) => (r.added ? 'Found ' + r.added + (r.added === 1 ? ' new purchase.' : ' new purchases.') : 'No new receipts.')
+      + (r.needsReview ? ' ' + r.needsReview + ' need a look in Review.' : '');
+
+    /**
+     * Look for new receipts (the button in To sort, and pull down): asks the
+     * script to read the inbox now, then reloads from the Sheet. The script's own
+     * 15 minute check keeps the Sheet filled while the app is closed.
+     */
+    async function lookForNew() {
+      let r;
+      try {
+        r = await api.call('sync');
+      } catch (err) {
+        if (err.kind !== 'timeout') throw err;
+        // The inbox check keeps going in the script; show what the Sheet has so far.
+        await loadEverything();
+        state.toast = 'The inbox check is taking a while. Anything it finds shows when you pull down again in a minute.';
+        return;
+      }
+      await loadEverything();
+      state.toast = r.busy ? 'Already looking. Pull down again in a minute.' : foundText(r);
+    }
+
+    /**
+     * Opening the app (and coming back to it after a minute or more away):
+     * show the Sheet right away, then read the inbox quietly, and reload only
+     * if that found something. No message when there's nothing new.
+     */
+    let lastOpenCheck = 0;
+    function openCheck() {
+      if (!api || pending || state.picker || state.dialog) return;
+      lastOpenCheck = now().getTime();
+      work(async () => {
+        await loadEverything();
+        let r;
+        try { r = await api.call('sync'); } catch (err) { if (err.kind === 'auth') throw err; return; }
+        if (r.added || r.needsReview) { await loadEverything(); state.toast = foundText(r); }
+      }, { spinner: false });
+    }
+    function backOnScreen() {
+      if (doc.hidden || renewIfDue()) return;
+      if (now().getTime() - lastOpenCheck >= 60000) openCheck();
+    }
+
+    /* ---------------- wiring ---------------- */
+
+    app.addEventListener('click', (e) => {
+      const el = e.target.closest('button[data-act]');
+      if (!el || !actions[el.dataset.act]) return;
+      e.preventDefault();
+      state.toast = null;
+      actions[el.dataset.act](el);
+    });
+
+    app.addEventListener('change', (e) => {
+      const el = e.target;
+      const act = el.dataset && el.dataset.act;
+      if (!act) return;
+      state.toast = null;
+      if (act === 'filterSelect') { state.filter = el.value; render(); }
+      else if (act === 'choice') { syncPicker(); state.picker.choice = el.value; if (el.value === 'ask' && state.picker.chosen && state.picker.ticked.indexOf(state.picker.chosen) < 0) state.picker.ticked.push(state.picker.chosen); render(); }
+      else if (act === 'alwaysBox') { state.picker.choice = el.checked ? 'always' : 'once'; }
+      else if (act === 'tick') {
+        const t = state.picker.ticked;
+        const i = t.indexOf(el.value);
+        if (el.checked && i < 0) t.push(el.value);
+        if (!el.checked && i >= 0) t.splice(i, 1);
+      } else if (act === 'ignoreAction') {
+        const text = el.dataset.text, whatToDo = el.value;
+        work(async () => { await api.call('saveIgnore', { text, whatToDo }); state.ignore = await api.call('ignoreList'); state.toast = 'Saved.'; });
+      } else if (act === 'cardFile') {
+        const file = el.files && el.files[0];
+        if (!file) return;
+        work(async () => { state.cardFile = L.readCardFile(await file.text()); });
+      }
+    });
+
+    app.addEventListener('input', (e) => {
+      const el = e.target;
+      if (el.dataset && el.dataset.act === 'searchStores') {
+        // Hide rows in place, so typing doesn't lose the keyboard.
+        state.storeSearch = el.value;
+        const q = el.value.trim().toUpperCase();
+        app.querySelectorAll('.store').forEach((row) => {
+          row.classList.toggle('hidden', !!q && row.dataset.store.toUpperCase().indexOf(q) < 0);
+        });
+      }
+    });
+
+    app.addEventListener('submit', (e) => {
+      const form = e.target.closest('form[data-form]');
+      if (!form || !forms[form.dataset.form]) return;
+      e.preventDefault();
+      state.toast = null;
+      forms[form.dataset.form](form);
+    });
+
+    /* ---------------- pull down to refresh ---------------- */
+
+    // Reads the Sheet again, like Refresh. Only from the very top of the
+    // screen, and never inside a picker or popup. Needs a check on a real iPhone.
+    const pullBox = doc.createElement('div');
+    pullBox.className = 'pull';
+    pullBox.setAttribute('aria-hidden', 'true');
+    if (doc.body) doc.body.insertBefore(pullBox, doc.body.firstChild);
+    let pullStart = null, pullNow = null;
+    const atTop = () => ((doc.scrollingElement || doc.documentElement || {}).scrollTop || 0) <= 0;
+    const showPull = (p) => {
+      pullBox.textContent = p.shown ? p.label : '';
+      pullBox.className = 'pull' + (p.shown ? ' shown' : '') + (p.ready ? ' ready' : '');
+    };
+    doc.addEventListener('touchstart', (e) => {
+      const inSheet = e.target && e.target.closest && e.target.closest('.sheet');
+      pullStart = api && !inSheet && atTop() && e.touches && e.touches.length === 1 ? e.touches[0].clientY : null;
+      pullNow = pullStart;
+    }, { passive: true });
+    doc.addEventListener('touchmove', (e) => {
+      if (pullStart === null || !e.touches) return;
+      pullNow = e.touches[0].clientY;
+      showPull(L.pullState(pullNow - pullStart));
+    }, { passive: true });
+    doc.addEventListener('touchend', () => {
+      if (pullStart === null) return;
+      const p = L.pullState(pullNow - pullStart);
+      pullStart = pullNow = null;
+      showPull({ shown: false });
+      if (p.ready && !pending) work(lookForNew);
+    });
+
+    /* ---------------- start ---------------- */
+
+    // A phone setup link, or Google sending the phone back after sign in:
+    // read it, then take it out of the address bar.
+    const hash = loc ? loc.hash : '';
+    const googleBack = L.readGoogleReturn(hash);
+    const fromLink = googleBack ? null : L.readSetupHash(hash);
+    if (loc && hash && (opts.history || root.history)) {
+      (opts.history || root.history).replaceState(null, '', loc.pathname + loc.search);
+    }
+    if (fromLink) {
+      const c = state.config || {};
+      const same = c.url === fromLink.url && (c.clientId || '') === (fromLink.clientId || '');
+      if (!same) {
+        clearMonthCache();
+        state.config = fromLink.clientId ? { url: fromLink.url, clientId: fromLink.clientId } : { url: fromLink.url, name: c.name || '' };
+        write(CONFIG_KEY, state.config);
+      }
+    }
+    if (googleBack) finishGoogle(googleBack);
+    api = signedIn(state.config) ? makeApi(state.config) : null;
+
+    render();
+    // Google's note runs out after about an hour. Opening the app with an old one asks Google for a fresh one quietly.
+    if (!(googleBack ? false : renewIfDue())) openCheck();
+
+    // No timed checks: the app reads the inbox when it opens, when it comes back
+    // on screen after a minute away, on pull down, and on the button in To sort.
+    doc.addEventListener('visibilitychange', backOnScreen);
+
+    return { state, idle, render, backOnScreen, needsRenewal };
+  }
+
+  function registerWorker() {
+    if (root.navigator && 'serviceWorker' in root.navigator && root.location && root.location.protocol === 'https:') {
+      root.navigator.serviceWorker.register('sw.js').catch(() => { /* the app still works, just not with no signal */ });
+    }
+  }
+
+  root.BudgetApp = { start, registerWorker, VERSION };
+})(typeof self !== 'undefined' ? self : this);
