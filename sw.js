@@ -5,15 +5,17 @@
  * version.json), so phones pick up the new files.
  */
 'use strict';
-const CACHE = 'family-budget-0.2.0';
+const CACHE = 'family-budget-0.2.1';
 const FILES = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'logic.js', 'api.js', 'views.js', 'app.js', 'start.js',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
+// cache: 'reload' skips the browser's own short term copy, so a new version
+// never stores an older file by mistake.
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {

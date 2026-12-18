@@ -17,7 +17,7 @@
   const L = root.BudgetLogic;
   const V = root.BudgetViews;
   const A = root.BudgetApi;
-  const VERSION = '0.2.0';
+  const VERSION = '0.2.1';
   const CONFIG_KEY = 'budget.config';
   const START_KEY = 'budget.startDay';
   const MONTH_PREFIX = 'budget.month.';
@@ -241,6 +241,7 @@
       },
       showAll() { syncPicker(); state.picker.showAll = !state.picker.showAll; render(); },
       openSplit() { syncPicker(); state.picker.splitOpen = true; render(); },
+      openMore() { syncPicker(); state.picker.moreOpen = true; render(); },
       // Excluding opens the note box right away, so the reason is easy to add.
       excludePick() { syncPicker(); state.picker.excluded = true; state.picker.error = ''; state.picker.focusNote = true; render(); },
       unexcludePick() { syncPicker(); state.picker.excluded = false; render(); },
@@ -976,7 +977,18 @@
 
   function registerWorker() {
     if (root.navigator && 'serviceWorker' in root.navigator && root.location && root.location.protocol === 'https:') {
-      root.navigator.serviceWorker.register('sw.js').catch(() => { /* the app still works, just not with no signal */ });
+      const sw = root.navigator.serviceWorker;
+      // A new version took over just after the app opened: load it now, once,
+      // so the new screens show on this open, not the next one. Not on the very
+      // first install, when there was no older version to replace.
+      const hadOlder = !!sw.controller;
+      let reloaded = false;
+      sw.addEventListener('controllerchange', () => {
+        if (!hadOlder || reloaded) return;
+        reloaded = true;
+        root.location.reload();
+      });
+      sw.register('sw.js').catch(() => { /* the app still works, just not with no signal */ });
     }
   }
 

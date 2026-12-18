@@ -103,7 +103,12 @@ header.plain .back { border: none; background: none; color: var(--brand); paddin
 .showall { border: none; background: none; color: var(--brand); text-align: left; padding: 4px 0; }
 fieldset { border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; margin: 0; }
 legend { color: var(--muted); font-size: 14px; padding: 0 4px; }
-.radio, .check { display: flex; align-items: center; min-height: 44px; flex-wrap: wrap; gap: 6px; }
+/* A box or round choice and its words (tickLine in views.js): the box has its own
+   column and sits centered against every line of the words, which wrap early. */
+.radio, .check { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; column-gap: 10px; min-height: 44px; padding: 4px 0; font-size: 15px; line-height: 1.35; }
+.radio input, .check input { margin: 0; width: 20px; height: 20px; justify-self: center; }
+.radio .words, .check .words { max-width: 30ch; }
+.radio .words select { width: auto; margin-top: 4px; }
 .radio select { width: auto; flex: 1; }
 .indent { padding-left: 30px; }
 .buttons { display: flex; gap: 8px; justify-content: flex-end; }
@@ -203,3 +208,19 @@ textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px
 .slot .cdot { width: 24px; height: 24px; border-radius: 12px; margin: 0; }
 .slot.on { outline: 2px solid var(--brand); }
 .slot.auto { width: auto; padding: 0 12px; font-size: 13px; }
+
+/* Tidier popup and Settings (Dec 18): centered, with fewer things in view. */
+.sheet-top { display: grid; grid-template-columns: 36px 1fr 36px; }
+.sheet-title { text-align: center; }
+.sheet-body > .cats { justify-content: center; }
+.sheet-body > .showall { text-align: center; }
+.sheet-body > .check, .sheet-body > .choices, .sheet-body > .field, .sheet-body > .more, .sheet-body > .more-box,
+.sheet-body > .split, .sheet-body > .excl-box, .sheet-body > .ticks { width: 100%; max-width: 380px; justify-self: center; }
+.check.always { font-size: 14px; color: var(--text); }
+.more { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: none; border: none; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); border-radius: 0; padding: 10px 2px; color: var(--text); font-size: 15px; }
+.more small { color: var(--muted); font-size: 13px; }
+.more-box { display: grid; gap: 10px; }
+.more-box .quiet { text-align: center; }
+.sheet-body > .buttons { width: 100%; max-width: 380px; justify-self: center; }
+.list.group { margin-bottom: 14px; }
+.list.group h2 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 6px 4px 0; }

@@ -257,10 +257,10 @@
     // checkbox. A new store, or one that asks each time, gets the three choices.
     let choices;
     if (info.known && !info.ask && p.mode === 'purchase') {
-      choices = `<label class="check"><input type="checkbox" data-act="alwaysBox"${p.choice === 'always' ? ' checked' : ''}>
-        Always assign ${esc(info.store)} to ${esc(p.chosen || 'this category')}</label>`;
+      choices = tickLine(`<input type="checkbox" data-act="alwaysBox"${p.choice === 'always' ? ' checked' : ''}>`,
+        `Always assign ${esc(info.store)} to ${esc(p.chosen || 'this category')}`, 'check always');
     } else {
-      const radio = (v, label) => `<label class="radio"><input type="radio" name="choice" value="${v}" data-act="choice"${p.choice === v ? ' checked' : ''}> ${label}</label>`;
+      const radio = (v, label) => tickLine(`<input type="radio" name="choice" value="${v}" data-act="choice"${p.choice === v ? ' checked' : ''}>`, label, 'radio');
       choices = `<fieldset class="choices"><legend>${info.ask ? `${esc(info.store)} asks each time` : `New store: ${esc(info.store)}`}</legend>
         ${radio('once', p.mode === 'store' ? 'Just the purchases listed now' : 'Just this purchase')}
         ${radio('always', `Always use this for ${esc(info.store)}`)}
@@ -271,7 +271,7 @@
       ? `<label class="field">Store name to match <input data-field="storeText" value="${esc(p.storeText)}" autocapitalize="characters"></label>` : '';
     const ticks = p.choice === 'ask'
       ? `<fieldset class="ticks"><legend>Categories ${esc(info.store)} could be</legend>
-          ${p.categories.map((c) => `<label class="check"><input type="checkbox" data-act="tick" value="${esc(c)}"${p.ticked.indexOf(c) >= 0 ? ' checked' : ''}> ${esc(c)}</label>`).join('')}
+          ${p.categories.map((c) => tickLine(`<input type="checkbox" data-act="tick" value="${esc(c)}"${p.ticked.indexOf(c) >= 0 ? ' checked' : ''}>`, esc(c))).join('')}
         </fieldset>` : '';
     const buttons = `<div class="buttons"><button data-act="closePicker">Cancel</button><button class="primary" data-act="savePick">Save</button></div>`;
     const error = p.error ? `<p class="error">${esc(p.error)}</p>` : '';
@@ -284,8 +284,7 @@
           ${buttons}`,
       });
     }
-    const extra = p.mode === 'purchase' ? `${splitBox(p)}${noteBox(p)}
-      <button class="quiet danger-text" data-act="excludePick">Exclude this purchase</button>` : '';
+    const extra = p.mode === 'purchase' ? moreOptions(p) : '';
     return sheet({
       label: 'Pick a category', close: 'closePicker', title: p.title, sub: p.subtitle,
       body: `<div class="cats">${cats.map(pickOne).join('')}${leaveUnsorted}</div>
@@ -295,6 +294,25 @@
         ${error}
         ${buttons}`,
     });
+  }
+
+  /**
+   * Note, split and exclude sit behind one "More options" row. A note or a
+   * split the purchase already has shows outside it, so nothing is hidden.
+   */
+  function moreOptions(p) {
+    const hasNote = !!(p.note || (p.was && p.was.note));
+    const hasSplit = !!p.splitOpen;
+    const shown = `${hasSplit ? splitBox(p) : ''}${hasNote ? noteBox(p) : ''}`;
+    if (!p.moreOpen) {
+      const left = [hasNote ? '' : 'note', hasSplit ? '' : 'split', 'exclude'].filter(Boolean).join(', ');
+      return `${shown}<button class="more" data-act="openMore" aria-expanded="false"><span>More options</span><small>${esc(left.charAt(0).toUpperCase() + left.slice(1))} &#9662;</small></button>`;
+    }
+    return `${shown}<div class="more-box">
+      ${hasNote ? '' : noteBox(p)}
+      ${hasSplit ? '' : splitBox(p)}
+      <button class="quiet danger-text" data-act="excludePick">Exclude this purchase</button>
+    </div>`;
   }
 
   function noteBox(p) {
@@ -359,22 +377,20 @@
 
   /* ---------------- Settings ---------------- */
 
-  const SETTINGS = [
-    ['budgetsEdit', 'Categories and monthly amounts'],
-    ['colors', 'Colors'],
-    ['monthStart', 'Day each month starts'],
-    ['storeKey', 'Store Key'],
-    ['keywords', 'Keywords'],
-    ['ignore', 'Ignore List'],
-    ['cardFile', 'Import a card activity file'],
-    ['account', 'Signed in'],
+  // Settings rows, in groups. A new row goes in the group it belongs to.
+  const SETTINGS_GROUPS = [
+    ['Budget', [['budgetsEdit', 'Categories and monthly amounts'], ['colors', 'Colors'], ['monthStart', 'Day each month starts']]],
+    ['Sorting rules', [['storeKey', 'Store Key'], ['keywords', 'Keywords'], ['ignore', 'Ignore List']]],
+    ['Data', [['cardFile', 'Import a card activity file']]],
+    ['Account', [['account', 'Signed in']]],
   ];
+  const SETTINGS = SETTINGS_GROUPS.reduce((all, g) => all.concat(g[1]), []);
 
   function settingsScreen(state) {
     const sub = state.settingsPage;
     if (!sub) {
       return `<header class="plain"><h1>Settings</h1></header>
-        <section class="list">${SETTINGS.map(([id, label]) => `<button class="row" data-act="settingsPage" data-page="${id}">${esc(id === 'account' ? 'Signed in as ' + ((state.config && (state.config.clientId ? state.config.email : state.config.name)) || '') : label)} <span>&#8250;</span></button>`).join('')}</section>
+        ${SETTINGS_GROUPS.map(([group, rows]) => `<section class="list group"><h2>${esc(group)}</h2>${rows.map(([id, label]) => `<button class="row" data-act="settingsPage" data-page="${id}">${esc(id === 'account' ? 'Signed in as ' + ((state.config && (state.config.clientId ? state.config.email : state.config.name)) || '') : label)} <span>&#8250;</span></button>`).join('')}</section>`).join('')}
         <p class="foot">Family Budget ${esc(state.version || '')}</p>`;
     }
     const top = (title) => `<header class="plain"><button data-act="settingsPage" data-page="" class="back">&#8249; Settings</button><h1>${esc(title)}</h1></header>`;
@@ -492,7 +508,7 @@
         <input name="category" value="${esc(r.category)}" aria-label="Category name">
         <input name="budget" value="${r.budget === null || r.budget === undefined ? '' : esc(r.budget)}" inputmode="decimal" aria-label="Monthly amount" placeholder="No budget">
         <button type="button" data-act="removeBudgetRow" data-row="${i}" aria-label="Remove ${esc(r.category)}">&#10005;</button>
-        <label class="check counts"><input type="checkbox" name="counts"${r.counts !== false ? ' checked' : ''}> Counts toward the monthly total</label>
+        ${tickLine(`<input type="checkbox" name="counts"${r.counts !== false ? ' checked' : ''}>`, 'Counts toward the monthly total', 'check counts')}
       </div>`).join('')}
       <button type="button" data-act="addBudgetRow">Add a category</button>
       <p class="sub">Total ${esc(L.money(total))} a month. Renaming a category here carries its purchases, stores and keywords along. A category that doesn't count shows in its own section under the main bar.</p>
@@ -532,7 +548,7 @@
           </button>
           ${editing ? `<form data-form="allowed" data-store="${esc(r.store)}" class="inline">
             <p class="sub">Standard options (none ticked means every category)</p>
-            ${cats.map((c) => `<label class="check"><input type="checkbox" name="allowed" value="${esc(c)}"${r.allowed.indexOf(c) >= 0 ? ' checked' : ''}> ${esc(c)}</label>`).join('')}
+            ${cats.map((c) => tickLine(`<input type="checkbox" name="allowed" value="${esc(c)}"${r.allowed.indexOf(c) >= 0 ? ' checked' : ''}>`, esc(c))).join('')}
             <div class="buttons"><button type="button" class="danger" data-act="deleteStore" data-store="${esc(r.store)}">Remove store</button><button class="primary">Save</button></div>
           </form>` : ''}
         </div>`;
@@ -592,6 +608,17 @@
    * left while the popup scrolls, and a swipe down closes it too (app.js wires
    * the swipe from data-close). Closing is the same as Cancel: nothing is saved.
    */
+  /**
+   * One shared way to draw a checkbox or a round choice with its words.
+   * The box sits in its own column, centered against all the lines of its
+   * words, and the words wrap in their own column, so the box never gets
+   * pushed onto a line by itself.
+   *   tickLine('<input type="checkbox" name="a">', 'Words that may wrap')
+   */
+  function tickLine(input, words, cls) {
+    return `<label class="${cls || 'check'}">${input}<span class="words">${words}</span></label>`;
+  }
+
   function sheet(o) {
     const tag = o.form ? 'form' : 'div';
     return `<div class="sheet" role="dialog" aria-label="${esc(o.label)}" data-close="${esc(o.close)}">
@@ -614,9 +641,9 @@
           const moveTo = d.answers[u.category] || {};
           return `<fieldset class="choices" data-index="${i}">
             <legend>${esc(u.category)} has ${esc(plural(u.purchases, 'purchase'))} (${esc(L.money(u.total))})</legend>
-            <label class="radio"><input type="radio" name="how${i}" value="move"${moveTo.how === 'move' ? ' checked' : ''}> Move them to
-              <select name="to${i}">${opt('', 'Pick one', !moveTo.to)}${keep.map((c) => opt(c, c, moveTo.to === c)).join('')}</select></label>
-            <label class="radio"><input type="radio" name="how${i}" value="unsort"${moveTo.how === 'unsort' ? ' checked' : ''}> Set them all to waiting for a category</label>
+            ${tickLine(`<input type="radio" name="how${i}" value="move"${moveTo.how === 'move' ? ' checked' : ''}>`, `Move them to
+              <select name="to${i}">${opt('', 'Pick one', !moveTo.to)}${keep.map((c) => opt(c, c, moveTo.to === c)).join('')}</select>`, 'radio')}
+            ${tickLine(`<input type="radio" name="how${i}" value="unsort"${moveTo.how === 'unsort' ? ' checked' : ''}>`, 'Set them all to waiting for a category', 'radio')}
           </fieldset>`;
         }).join('')}
         <div class="buttons"><button type="button" data-act="closeDialog">Cancel</button><button class="primary">Continue</button></div>`, 'removals');
@@ -624,7 +651,7 @@
     if (d.kind === 'moveConfirm') {
       return frame('Move purchases', 'Move these purchases?', `
         ${d.moves.map((m) => `<p>${esc(plural(m.purchases, 'purchase'))}, ${esc(L.money(m.total))} total, move from <b>${esc(m.from)}</b> to <b>${esc(m.to)}</b>.</p>`).join('')}
-        ${d.moves.map((m, i) => (m.budget ? `<label class="check"><input type="checkbox" name="addBudget${i}"> Also add ${esc(m.from)}'s ${esc(L.money(m.budget, { whole: true }))} budget to ${esc(m.to)}</label>` : '')).join('')}
+        ${d.moves.map((m, i) => (m.budget ? tickLine(`<input type="checkbox" name="addBudget${i}">`, `Also add ${esc(m.from)}'s ${esc(L.money(m.budget, { whole: true }))} budget to ${esc(m.to)}`) : '')).join('')}
         <div class="buttons"><button type="button" data-act="closeDialog">Cancel</button><button class="primary">Move them</button></div>`, 'moveConfirm');
     }
     if (d.kind === 'budgetsChanged') {
