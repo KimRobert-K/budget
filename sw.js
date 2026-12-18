@@ -5,7 +5,7 @@
  * version.json), so phones pick up the new files.
  */
 'use strict';
-const CACHE = 'family-budget-0.1.0';
+const CACHE = 'family-budget-0.2.0';
 const FILES = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'logic.js', 'api.js', 'views.js', 'app.js', 'start.js',

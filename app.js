@@ -17,7 +17,7 @@
   const L = root.BudgetLogic;
   const V = root.BudgetViews;
   const A = root.BudgetApi;
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
   const CONFIG_KEY = 'budget.config';
   const START_KEY = 'budget.startDay';
   const MONTH_PREFIX = 'budget.month.';
@@ -63,7 +63,7 @@
       today,
       startDay,
       month: L.periodKey(today, startDay),
-      data: null, loading: false, banner: null, toast: null, busy: false, slow: false,
+      data: null, loading: false, banner: null, toast: null, segment: null, busy: false, slow: false,
       filter: '', sortView: 'one', unsorted: null,
       review: null, reviewCount: 0, reviewOpen: null, ignoreActions: null,
       settingsPage: '', formError: '',
@@ -78,6 +78,11 @@
 
     function render() {
       app.innerHTML = V.page(state);
+      if (state.picker && state.picker.focusNote) {
+        state.picker.focusNote = false;
+        const note = app.querySelector('[data-field="note"]');
+        if (note && note.focus) note.focus();
+      }
       if (state.highlight && state.tab === 'purchases') {
         const row = app.querySelector('.tx.hl');
         if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
@@ -204,8 +209,11 @@
         if (!t) return;
         const info = t.picker || { store: t.suggestion, known: false, ask: false, suggest: '', allowed: [] };
         const chosen = t.category || info.suggest || '';
+        const lines = (t.split || []).map((x) => ({ amount: Math.abs(x.amount).toFixed(2), category: x.category }));
         state.picker = {
-          mode: 'purchase', id: t.id, info, current: t.category,
+          mode: 'purchase', id: t.id, info, current: t.category, amount: t.amount,
+          note: t.note || '', lines, splitOpen: lines.length > 0, excluded: !!t.excluded,
+          was: { note: t.note || '', split: JSON.stringify(t.split || []), excluded: !!t.excluded },
           title: t.merchant, subtitle: L.money(t.amount) + ' · ' + L.dateLabel(t.date, state.today),
           categories: state.data.categories, chosen,
           showAll: !!(info.allowed.length && chosen && info.allowed.indexOf(chosen) < 0),
@@ -232,37 +240,32 @@
         render();
       },
       showAll() { syncPicker(); state.picker.showAll = !state.picker.showAll; render(); },
+      openSplit() { syncPicker(); state.picker.splitOpen = true; render(); },
+      // Excluding opens the note box right away, so the reason is easy to add.
+      excludePick() { syncPicker(); state.picker.excluded = true; state.picker.error = ''; state.picker.focusNote = true; render(); },
+      unexcludePick() { syncPicker(); state.picker.excluded = false; render(); },
+      segment(el) {
+        const i = Number(el.dataset.index);
+        state.segment = state.segment === i ? null : i;
+        render();
+      },
       closePicker() { state.picker = null; render(); },
+      closeToast() { render(); }, // the click handler has already cleared it
       savePick() {
         syncPicker();
         const p = state.picker;
         p.error = '';
-        if (p.choice !== 'once' && !p.chosen) { p.error = 'Pick a category first.'; return render(); }
-        if (p.mode === 'store' && !p.chosen) { p.error = 'Pick a category first.'; return render(); }
-        if (p.mode === 'purchase' && p.chosen === p.current && p.choice === 'once') { state.picker = null; return render(); }
+        if (p.mode === 'purchase') return savePurchasePick(p);
+        if (!p.chosen) { p.error = 'Pick a category first.'; return render(); }
         return work(async () => {
-          let r;
-          if (p.mode === 'purchase') {
-            const body = { id: p.id, category: p.chosen, choice: p.choice };
-            if (p.choice !== 'once') body.store = p.info.known && !p.info.ask ? p.info.store : p.storeText;
-            if (p.choice === 'ask') body.allowed = orderLike(p.ticked, p.categories);
-            r = await api.call('setCategory', body);
-            state.toast = pickToast(p, r.alsoUpdated);
-            if (r.sorted && r.sorted.length) showSorted(state.toast, r.sorted, r.alsoUpdated, true);
-          } else {
-            const body = { store: p.choice === 'always' ? p.storeText : p.group.match, category: p.chosen, choice: p.choice };
-            if (p.choice === 'ask') body.allowed = orderLike(p.ticked, p.categories);
-            r = await api.call('assignStore', body);
-            state.toast = 'Sorted ' + r.updated + (r.updated === 1 ? ' purchase' : ' purchases') + ' as ' + p.chosen + '.';
-            if (r.sorted && r.sorted.length) showSorted(state.toast, r.sorted, r.updated, false);
-          }
-          state.picker = null;
-          if (state.dialog && state.dialog.kind === 'sorted') state.toast = null; // the list says it
+          const body = { store: p.choice === 'always' ? p.storeText : p.group.match, category: p.chosen, choice: p.choice };
+          if (p.choice === 'ask') body.allowed = orderLike(p.ticked, p.categories);
+          const r = await api.call('assignStore', body);
+          state.toast = 'Sorted ' + r.updated + (r.updated === 1 ? ' purchase' : ' purchases') + ' as ' + p.chosen + '.';
+          if (r.sorted && r.sorted.length) showSorted(state.toast, r.sorted, r.updated, false);
+          afterPick();
           await refreshAfterChange();
-        }).then(() => {
-          // If the save failed, show why inside the picker, which is still open.
-          if (state.picker && state.toast) { state.picker.error = state.toast; state.toast = null; render(); }
-        });
+        }).then(keepPickerError);
       },
 
       reviewForm(el) {
@@ -285,6 +288,7 @@
         state.banner = state.banner && state.banner.kind === 'offline' ? state.banner : null;
         const loaders = {
           budgetsEdit: loadBudgets,
+          colors: loadColors,
           storeKey: async () => { state.storeKey = (await api.call('storeKey')).rows; },
           keywords: async () => { state.keywords = (await api.call('keywords')).rows; },
           ignore: async () => { state.ignore = await api.call('ignoreList'); },
@@ -294,11 +298,20 @@
         render();
       },
       loadBudgets() { return work(loadBudgets); },
+      loadColors() { return work(loadColors); },
+      openColor(el) { state.colorOpen = state.colorOpen === el.dataset.category ? null : el.dataset.category; render(); },
+      pickFamily(el) { return saveColors({ family: el.dataset.family }, 'Colors changed to ' + L.PALETTES[el.dataset.family].name + '.'); },
+      pickColor(el) {
+        const colors = {};
+        colors[el.dataset.category] = el.dataset.slot === '' ? '' : Number(el.dataset.slot);
+        state.colorOpen = null;
+        return saveColors({ colors }, 'Saved.');
+      },
       loadStoreKey() { return work(async () => { state.storeKey = (await api.call('storeKey')).rows; }); },
       loadKeywords() { return work(async () => { state.keywords = (await api.call('keywords')).rows; }); },
       loadIgnore() { return work(async () => { state.ignore = await api.call('ignoreList'); }); },
 
-      addBudgetRow() { syncBudgets(); state.budgetDraft.rows.push({ category: '', budget: null }); render(); },
+      addBudgetRow() { syncBudgets(); state.budgetDraft.rows.push({ category: '', budget: null, counts: true }); render(); },
       removeBudgetRow(el) { syncBudgets(); state.budgetDraft.rows.splice(Number(el.dataset.row), 1); render(); },
 
       editStore(el) {
@@ -384,7 +397,7 @@
 
     function draftFrom(version, rows) {
       const copy = rows.map((b) => ({ category: b.category, budget: b.budget }));
-      return { version, base: copy, rows: rows.map((b) => ({ category: b.category, budget: b.budget, from: b.category })) };
+      return { version, base: copy, rows: rows.map((b) => ({ category: b.category, budget: b.budget, from: b.category, counts: b.counts !== false, color: b.color || null })) };
     }
 
     function pickToast(p, also) {
@@ -402,6 +415,82 @@
       if (!p) return;
       const input = app.querySelector('[data-field="storeText"]');
       if (input) p.storeText = input.value.trim();
+      const note = app.querySelector('[data-field="note"]');
+      if (note) p.note = note.value;
+      const rows = app.querySelectorAll('.split-line[data-line]');
+      if (rows.length) {
+        p.lines = Array.prototype.map.call(rows, (row) => ({
+          amount: row.querySelector('[data-split="amount"]').value.trim(),
+          category: row.querySelector('[data-split="category"]').value,
+        }));
+      }
+    }
+
+    /**
+     * Saving the picker for one purchase: its category (with Always or Ask
+     * when picked), then its note, split lines and excluded mark in one
+     * savePurchase request. Only what changed is sent.
+     */
+    function savePurchasePick(p) {
+      if (!p.excluded) {
+        if (p.choice !== 'once' && !p.chosen) { p.error = 'Pick a category first.'; return render(); }
+      }
+      const st = p.splitOpen ? L.splitState(p.amount, p.lines) : null;
+      if (st && st.error && !p.excluded) { p.error = st.error; return render(); }
+      const edit = {};
+      if (p.note.replace(/\s+/g, ' ').trim() !== p.was.note) edit.note = p.note;
+      if (p.excluded !== p.was.excluded) edit.excluded = p.excluded;
+      if (st && !p.excluded && JSON.stringify(st.parts) !== p.was.split) edit.split = st.parts;
+      const category = !p.excluded && (p.chosen !== p.current || p.choice !== 'once');
+      if (!category && !Object.keys(edit).length) { state.picker = null; return render(); }
+      return work(async () => {
+        if (category) {
+          const body = { id: p.id, category: p.chosen, choice: p.choice };
+          if (p.choice !== 'once') body.store = p.info.known && !p.info.ask ? p.info.store : p.storeText;
+          if (p.choice === 'ask') body.allowed = orderLike(p.ticked, p.categories);
+          const r = await api.call('setCategory', body);
+          state.toast = pickToast(p, r.alsoUpdated);
+          if (r.sorted && r.sorted.length) showSorted(state.toast, r.sorted, r.alsoUpdated, true);
+        }
+        if (Object.keys(edit).length) {
+          await api.call('savePurchase', Object.assign({ id: p.id }, edit));
+          if (edit.excluded === true) state.toast = 'Excluded. It stays in the Sheet and counts nowhere.';
+          else if (edit.excluded === false) state.toast = 'Counted again.';
+          else if (!category) state.toast = edit.split ? (edit.split.length ? 'Split saved.' : 'Split removed.') : 'Note saved.';
+        }
+        afterPick();
+        await refreshAfterChange();
+      }).then(keepPickerError);
+    }
+
+    function afterPick() {
+      state.picker = null;
+      if (state.dialog && state.dialog.kind === 'sorted') state.toast = null; // the list says it
+    }
+
+    // If a save failed, show why inside the picker, which is still open.
+    function keepPickerError() {
+      if (state.picker && state.toast) { state.picker.error = state.toast; state.toast = null; render(); }
+    }
+
+    async function loadColors() {
+      const [list, settings] = await Promise.all([api.call('budgets'), api.call('settings')]);
+      state.budgetDraft = draftFrom(list.version, list.rows);
+      state.colorFamily = settings.colorFamily || 'bright';
+    }
+
+    /** The one way colors are saved: the family, a category's slot, or both. */
+    function saveColors(body, done) {
+      return work(async () => {
+        const r = await api.call('setColors', body);
+        state.colorFamily = r.family;
+        const version = state.budgetDraft ? state.budgetDraft.version : null;
+        state.budgetDraft = draftFrom(version, r.rows);
+        // The fingerprint changed with the colors, so the budget list is read again before its next save.
+        await loadBudgets();
+        state.toast = done;
+        await loadMonth();
+      });
     }
 
     async function loadBudgets() {
@@ -416,6 +505,8 @@
         const r = state.budgetDraft.rows[Number(el.dataset.row)];
         r.category = el.querySelector('[name="category"]').value;
         r.budget = el.querySelector('[name="budget"]').value;
+        const counts = el.querySelector('[name="counts"]');
+        if (counts) r.counts = counts.checked;
       });
     }
 
@@ -475,7 +566,7 @@
           const raw = String(r.budget === null || r.budget === undefined ? '' : r.budget).trim();
           const amount = raw === '' ? null : L.parseMoney(raw);
           if (raw !== '' && (amount === null || amount < 0)) { state.toast = 'Check the amount for ' + name + '.'; return render(); }
-          const row = { category: name, budget: amount };
+          const row = { category: name, budget: amount, counts: r.counts !== false };
           if (r.from) row.from = r.from;
           list.push(row);
         }
@@ -737,6 +828,8 @@
 
     app.addEventListener('change', (e) => {
       const el = e.target;
+      // A split line changed: work out the lines again, which adds or removes the empty line at the end.
+      if (el.dataset && el.dataset.split && state.picker) { syncPicker(); render(); return; }
       const act = el.dataset && el.dataset.act;
       if (!act) return;
       state.toast = null;
@@ -793,7 +886,7 @@
       pullBox.className = 'pull' + (p.shown ? ' shown' : '') + (p.ready ? ' ready' : '');
     };
     doc.addEventListener('touchstart', (e) => {
-      const inSheet = e.target && e.target.closest && e.target.closest('.sheet');
+      const inSheet = e.target && e.target.closest && e.target.closest('.sheet, .toast');
       pullStart = api && !inSheet && atTop() && e.touches && e.touches.length === 1 ? e.touches[0].clientY : null;
       pullNow = pullStart;
     }, { passive: true });
@@ -808,6 +901,44 @@
       pullStart = pullNow = null;
       showPull({ shown: false });
       if (p.ready && !pending) work(lookForNew);
+    });
+
+    /*
+     * Swipe to close, shared by every popup and the bottom notice. Each one says
+     * which action closes it in data-close. A popup follows the finger down and
+     * closes past 90px, but only when its list is scrolled to the top, so
+     * scrolling a long list never closes it. The notice also goes sideways.
+     */
+    let swipe = null;
+    doc.addEventListener('touchstart', (e) => {
+      const box = e.target && e.target.closest && e.target.closest('[data-close]');
+      if (!box || !e.touches || e.touches.length !== 1) { swipe = null; return; }
+      const body = box.querySelector('.sheet-body');
+      swipe = { box, moving: body || box, notice: !body, x: e.touches[0].clientX, y: e.touches[0].clientY,
+        fromTop: !body || body.scrollTop <= 0, dx: 0, dy: 0 };
+    }, { passive: true });
+    doc.addEventListener('touchmove', (e) => {
+      if (!swipe || !e.touches) return;
+      swipe.dx = e.touches[0].clientX - swipe.x;
+      swipe.dy = e.touches[0].clientY - swipe.y;
+      const st = swipe.moving.style;
+      if (swipe.notice && Math.abs(swipe.dx) > Math.abs(swipe.dy)) st.transform = 'translateX(' + swipe.dx + 'px)';
+      else if (swipe.fromTop && swipe.dy > 0) st.transform = 'translateY(' + swipe.dy + 'px)';
+    }, { passive: true });
+    doc.addEventListener('touchend', () => {
+      if (!swipe) return;
+      const s = swipe; swipe = null;
+      const gone = L.swipeCloses(s.dx, s.dy, { sideways: s.notice, fromTop: s.fromTop });
+      if (gone && actions[s.box.dataset.close]) {
+        state.toast = null;
+        actions[s.box.dataset.close]();
+      } else {
+        s.moving.style.transform = '';
+      }
+    });
+    // The notice fades after 6 seconds; once it has, it stays gone instead of coming back on the next screen change.
+    doc.addEventListener('animationend', (e) => {
+      if (e.target && e.target.classList && e.target.classList.contains('toast')) state.toast = null;
     });
 
     /* ---------------- start ---------------- */

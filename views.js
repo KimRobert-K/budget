@@ -31,7 +31,7 @@
       ${inside ? tabBar(state) : ''}
       ${state.picker ? picker(state) : ''}
       ${state.dialog ? dialog(state) : ''}
-      ${state.toast ? `<div class="toast" role="alert">${esc(state.toast)}</div>` : ''}
+      ${state.toast ? toast(state.toast) : ''}
       ${state.busy ? '<div class="busy" aria-label="Working"></div>' : ''}
       ${state.busy && state.slow ? '<div class="slow" role="status">Still working. The Sheet can take up to 15 seconds.</div>' : ''}`;
   }
@@ -79,11 +79,17 @@
     if (!d) return monthHeader(state) + nothingYet(state);
     const t = d.totals;
     const days = L.daysLeft(state.month, state.today, d.period.startDay);
-    const overall = L.budgetLevel(t.spent, t.budget);
     const notice = state.reviewCount
       ? `<button class="notice" data-act="tab" data-tab="review">${esc(plural(state.reviewCount, 'card alert email'))} couldn't be read. Tap to look.</button>`
       : '';
-    const lines = d.budgets.concat(d.other).map((b) => budgetLine(b)).join('');
+    const family = d.colorFamily || 'bright';
+    const colors = { light: L.categoryColors(d.budgets.concat(d.separate || []), family, false), dark: L.categoryColors(d.budgets.concat(d.separate || []), family, true) };
+    const lines = d.budgets.concat(d.other).map((b) => budgetLine(b, colors)).join('');
+    const separate = (d.separate || []).length
+      ? `<section class="separate"><h2>Tracked separately</h2>
+          <p class="sub">${esc(L.money(t.separateSpent || 0))} this month. Not part of the total above.</p>
+          <div class="lines">${d.separate.map((b) => budgetLine(b, colors)).join('')}</div></section>`
+      : '';
     const unsorted = d.uncategorized.count
       ? `<button class="line unsorted" data-act="tab" data-tab="sort">
           <span class="name">Waiting for a category</span>
@@ -94,25 +100,52 @@
     return `${monthHeader(state)}${notice}
       <section class="total">
         <div class="big">${esc(L.money(t.spent))} <small>of ${esc(L.money(t.budget, { whole: true }))}</small></div>
-        ${bar(overall)}
+        ${stackedBar(d, state)}
         <div class="sub">${t.over > 0 ? `<b class="over">${esc(L.money(t.over))} over</b>` : `${esc(L.money(t.left))} left`}${days !== null ? ` &middot; ${esc(plural(days, 'day'))} left` : ''}${t.overCount ? ` &middot; ${esc(plural(t.overCount, 'category', 'categories'))} over` : ''}</div>
       </section>
       ${unsorted}
       <section class="lines">${lines}</section>
+      ${separate}
       ${d.lastSync ? `<p class="foot">Last email check: ${esc(timeLabel(d.lastSync))}. Pull down to check now.</p>` : ''}`;
   }
 
-  function budgetLine(b) {
+  /** The colored dot for a category, in its light and dark mode color. */
+  function swatch(name, colors) {
+    const l = colors && colors.light[name], dk = colors && colors.dark[name];
+    return l ? `<i class="cdot" style="--c:${esc(l.hex)};--cd:${esc(dk.hex)}"></i>` : '';
+  }
+
+  /**
+   * The big bar: one colored piece per category, Unsorted in gray, and the
+   * empty end is what's left. Tap a piece to see its name and amount; the key
+   * under the bar names every color. Over budget, the bar fills and a line
+   * marks where the budget ended.
+   */
+  function stackedBar(d, state) {
+    const family = d.colorFamily || 'bright';
+    const light = L.barPieces(d, family, false), dark = L.barPieces(d, family, true);
+    if (!light.pieces.length) return '<span class="bar none"></span>';
+    const tip = state.segment !== null && state.segment !== undefined ? light.pieces[state.segment] : null;
+    const segs = light.pieces.map((p, i) => `<button class="seg${p.stripes ? ' stripes' : ''}${tip === p ? ' on' : ''}" data-act="segment" data-index="${i}"
+      style="width:${p.pct}%;--c:${esc(p.hex)};--cd:${esc(dark.pieces[i].hex)}" aria-label="${esc(p.category)}, ${esc(L.money(p.amount))}"></button>`).join('');
+    const line = light.budgetPct !== null ? `<span class="budget-mark" style="left:${light.budgetPct}%"></span>` : '';
+    const key = light.pieces.map((p, i) => `<li><i class="cdot${p.stripes ? ' stripes' : ''}" style="--c:${esc(p.hex)};--cd:${esc(dark.pieces[i].hex)}"></i>${esc(p.category)}</li>`).join('');
+    return `<div class="sbar${light.over ? ' over' : ''}">${segs}${line}</div>
+      ${tip ? `<div class="seg-tip" role="status"><b>${esc(tip.category)}</b> ${esc(L.money(tip.amount))}</div>` : ''}
+      <ul class="key">${key}</ul>`;
+  }
+
+  function budgetLine(b, colors) {
     const lvl = L.budgetLevel(b.spent, b.budget);
     let sub;
     if (b.budget === null) sub = 'No budget set';
     else if (b.over > 0) sub = `<b class="over">${esc(L.money(b.over))} over</b> of ${esc(L.money(b.budget, { whole: true }))}`;
     else sub = `${esc(L.money(b.left))} left of ${esc(L.money(b.budget, { whole: true }))}`;
     return `<button class="line" data-act="filter" data-category="${esc(b.category)}">
-      <span class="name">${esc(b.category)}</span>
+      <span class="name">${swatch(b.category, colors)}${esc(b.category)}</span>
       <span class="amt">${esc(L.money(b.spent))}</span>
       ${bar(lvl)}
-      <span class="sub">${sub} &middot; ${esc(b.share)}%</span>
+      <span class="sub">${sub}${b.share === null || b.share === undefined ? '' : ` &middot; ${esc(b.share)}%`}</span>
     </button>`;
   }
 
@@ -134,22 +167,29 @@
     if (!d) return monthHeader(state) + nothingYet(state);
     const f = state.filter || '';
     const cats = d.categories.concat(d.other.map((o) => o.category));
-    const list = d.transactions.filter((t) => !f || (f === '__unsorted' ? !t.category : t.category === f));
+    const list = d.transactions.filter((t) => L.purchaseMatches(t, f));
+    const excluded = d.transactions.some((t) => t.excluded);
     const groups = L.groupByDate(list, state.today);
     return `${monthHeader(state)}
       <label class="filter">Show <select data-act="filterSelect">
         ${opt('', 'Every category', !f)}${opt('__unsorted', 'Waiting for a category', f === '__unsorted')}
         ${cats.map((c) => opt(c, c, f === c)).join('')}
+        ${excluded || f === '__excluded' ? opt('__excluded', 'Excluded', f === '__excluded') : ''}
       </select></label>
       ${groups.length ? groups.map((g) => `<section class="day"><h2>${esc(g.label)} <span>${esc(L.money(g.total))}</span></h2>
         ${g.items.map((t) => purchaseRow(t, state.highlight)).join('')}</section>`).join('') : '<p class="empty">No purchases here.</p>'}`;
   }
 
   function purchaseRow(t, highlight) {
-    return `<button class="tx${highlight === t.id ? ' hl' : ''}" data-act="pick" data-id="${esc(t.id)}">
+    const parts = t.split && t.split.length ? L.piecesOfPurchase(t) : null;
+    const where = t.excluded ? '<b class="excl">Excluded</b>'
+      : parts ? `Split: ${parts.map((p) => `${p.category ? esc(p.category) : '<b class="wait">waiting</b>'} ${esc(L.money(p.amount))}`).join(', ')}`
+        : t.category ? esc(t.category) : '<b class="wait">Pick a category</b>';
+    return `<button class="tx${highlight === t.id ? ' hl' : ''}${t.excluded ? ' excluded' : ''}" data-act="pick" data-id="${esc(t.id)}">
       <span class="name">${esc(t.merchant)}</span>
       <span class="amt${t.amount < 0 ? ' refund' : ''}">${esc(L.money(t.amount))}</span>
-      <span class="sub">${t.category ? esc(t.category) : '<b class="wait">Pick a category</b>'}${t.card ? ` &middot; card ${esc(t.card)}` : ''}</span>
+      <span class="sub">${where}${t.card ? ` &middot; card ${esc(t.card)}` : ''}</span>
+      ${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}
     </button>`;
   }
 
@@ -171,7 +211,7 @@
   function oneAtATime(state) {
     const d = state.data;
     if (!d) return nothingYet(state);
-    const waiting = d.transactions.filter((t) => !t.category);
+    const waiting = d.transactions.filter((t) => L.purchaseMatches(t, '__unsorted'));
     if (!waiting.length) {
       return `<p class="empty">Nothing waiting in ${esc(L.periodLabel(state.month, d.period.startDay))}.</p>
         <p class="center"><button data-act="sortView" data-view="stores">See every month by store</button></p>`;
@@ -233,16 +273,52 @@
       ? `<fieldset class="ticks"><legend>Categories ${esc(info.store)} could be</legend>
           ${p.categories.map((c) => `<label class="check"><input type="checkbox" data-act="tick" value="${esc(c)}"${p.ticked.indexOf(c) >= 0 ? ' checked' : ''}> ${esc(c)}</label>`).join('')}
         </fieldset>` : '';
-    return `<div class="sheet" role="dialog" aria-label="Pick a category">
-      <div class="sheet-body">
-        <header><b>${esc(p.title)}</b><span>${esc(p.subtitle)}</span></header>
-        <div class="cats">${cats.map(pickOne).join('')}${leaveUnsorted}</div>
+    const buttons = `<div class="buttons"><button data-act="closePicker">Cancel</button><button class="primary" data-act="savePick">Save</button></div>`;
+    const error = p.error ? `<p class="error">${esc(p.error)}</p>` : '';
+    if (p.mode === 'purchase' && p.excluded) {
+      return sheet({
+        label: 'Excluded purchase', close: 'closePicker', title: p.title, sub: p.subtitle,
+        body: `<p class="excl-box"><b>Excluded.</b> This purchase stays in the Sheet but counts nowhere.</p>
+          ${noteBox(p)}${error}
+          <button class="quiet" data-act="unexcludePick">Count this purchase again</button>
+          ${buttons}`,
+      });
+    }
+    const extra = p.mode === 'purchase' ? `${splitBox(p)}${noteBox(p)}
+      <button class="quiet danger-text" data-act="excludePick">Exclude this purchase</button>` : '';
+    return sheet({
+      label: 'Pick a category', close: 'closePicker', title: p.title, sub: p.subtitle,
+      body: `<div class="cats">${cats.map(pickOne).join('')}${leaveUnsorted}</div>
         ${showAll}
         ${choices}${storeText}${ticks}
-        ${p.error ? `<p class="error">${esc(p.error)}</p>` : ''}
-        <div class="buttons"><button data-act="closePicker">Cancel</button><button class="primary" data-act="savePick">Save</button></div>
-      </div>
-    </div>`;
+        ${extra}
+        ${error}
+        ${buttons}`,
+    });
+  }
+
+  function noteBox(p) {
+    return `<label class="field">Note <textarea data-field="note" rows="2" maxlength="500" placeholder="${p.excluded ? 'Why it is excluded, like a cancelled charge' : 'Optional'}">${esc(p.note || '')}</textarea></label>`;
+  }
+
+  /**
+   * Split lines, laid out the way you asked: the first line is the purchase's
+   * own category holding what's left, and under it an empty line. Fill a line
+   * with an amount and a category and its amount comes off the first line,
+   * and a new empty line appears. Clear a line's amount to give it back.
+   */
+  function splitBox(p) {
+    if (!p.splitOpen) return `<button class="quiet" data-act="openSplit">Split this purchase</button>`;
+    const st = L.splitState(p.amount, p.lines);
+    const cats = p.categories;
+    return `<fieldset class="split"><legend>Split this purchase</legend>
+      <div class="split-line first"><span>${p.chosen ? esc(p.chosen) : '<b class="wait">Waiting for a category</b>'}</span> <b>${esc(L.money(st.first))}</b></div>
+      ${st.lines.map((l, i) => `<div class="split-line" data-line="${i}">
+        <input data-split="amount" inputmode="decimal" placeholder="Amount" value="${esc(l.amount)}" aria-label="Amount for line ${i + 2}">
+        <select data-split="category" aria-label="Category for line ${i + 2}">${opt('', 'Category', !l.category)}${cats.map((c) => opt(c, c, l.category === c)).join('')}</select>
+        ${l.error ? `<span class="error">${esc(l.error)}</span>` : ''}
+      </div>`).join('')}
+    </fieldset>`;
   }
 
   /* ---------------- Review ---------------- */
@@ -285,6 +361,7 @@
 
   const SETTINGS = [
     ['budgetsEdit', 'Categories and monthly amounts'],
+    ['colors', 'Colors'],
     ['monthStart', 'Day each month starts'],
     ['storeKey', 'Store Key'],
     ['keywords', 'Keywords'],
@@ -305,6 +382,7 @@
     switch (sub) {
       case 'account': return top('Signed in') + accountScreen(state);
       case 'budgetsEdit': return top(label) + budgetsEdit(state);
+      case 'colors': return top(label) + colorsPage(state);
       case 'monthStart': return top(label) + monthStart(state);
       case 'storeKey': return top(label) + storeKey(state);
       case 'keywords': return top(label) + keywords(state);
@@ -373,19 +451,51 @@
     return state.loading ? '<p class="empty">Loading...</p>' : `<p class="center"><button data-act="${act}">Load</button></p>`;
   }
 
+  /**
+   * Colors: pick a family for both phones, then change any category's color
+   * within it. Each tap saves. A category left on Automatic takes the color
+   * for its place in the budget list.
+   */
+  function colorsPage(state) {
+    const wait = loadingOr(state, state.budgetDraft && state.colorFamily, 'loadColors');
+    if (wait) return wait;
+    const family = state.colorFamily;
+    const swatches = (fam) => L.PALETTES[fam].light.map((hex, i) => `<i class="cdot${L.PALETTES[fam].stripes && i % 2 ? ' stripes' : ''}" style="--c:${esc(hex)};--cd:${esc(L.PALETTES[fam].dark[i])}"></i>`).join('');
+    const families = L.FAMILY_ORDER.map((f) => `<button class="row family${f === family ? ' on' : ''}" data-act="pickFamily" data-family="${f}" aria-pressed="${f === family}">
+      <span class="fname">${esc(L.PALETTES[f].name)}${f === family ? ' <small>in use</small>' : ''}</span><span class="swatches">${swatches(f)}</span></button>`).join('');
+    const rows = state.budgetDraft.rows.filter((r) => r.category);
+    const pal = L.PALETTES[family];
+    const auto = L.categoryColors(rows.map((r) => ({ category: r.category })), family, false);
+    const open = state.colorOpen;
+    const cats = rows.map((r) => {
+      const now = r.color || null;
+      const shown = now || auto[r.category].slot;
+      const choices = open === r.category ? `<div class="slot-pick">
+          <button class="slot auto${now ? '' : ' on'}" data-act="pickColor" data-category="${esc(r.category)}" data-slot="">Automatic</button>
+          ${pal.light.map((hex, i) => `<button class="slot${now === i + 1 ? ' on' : ''}" data-act="pickColor" data-category="${esc(r.category)}" data-slot="${i + 1}" aria-label="Color ${i + 1}"><i class="cdot" style="--c:${esc(hex)};--cd:${esc(pal.dark[i])}"></i></button>`).join('')}
+        </div>` : '';
+      return `<button class="row" data-act="openColor" data-category="${esc(r.category)}"><span><i class="cdot" style="--c:${esc(pal.light[shown - 1])};--cd:${esc(pal.dark[shown - 1])}"></i>${esc(r.category)}${now ? '' : ' <small>automatic</small>'}</span><span>&#8250;</span></button>${choices}`;
+    }).join('');
+    return `<p class="sub">Both phones use the same colors. Unsorted is always gray.</p>
+      <h2 class="sec">Color family</h2><section class="list">${families}</section>
+      <h2 class="sec">Each category</h2><section class="list">${cats}</section>
+      <p class="foot">With more than 8 categories, colors repeat. Pick a different one for any two that sit next to each other.</p>`;
+  }
+
   function budgetsEdit(state) {
     const wait = loadingOr(state, state.budgetDraft, 'loadBudgets');
     if (wait) return wait;
     const rows = state.budgetDraft.rows;
-    const total = rows.reduce((s, r) => s + (Number(r.budget) || 0), 0);
+    const total = rows.reduce((s, r) => s + (r.counts !== false ? Number(r.budget) || 0 : 0), 0);
     return `<form data-form="budgets" class="stack">
       ${rows.map((r, i) => `<div class="budget-row" data-row="${i}">
         <input name="category" value="${esc(r.category)}" aria-label="Category name">
         <input name="budget" value="${r.budget === null || r.budget === undefined ? '' : esc(r.budget)}" inputmode="decimal" aria-label="Monthly amount" placeholder="No budget">
         <button type="button" data-act="removeBudgetRow" data-row="${i}" aria-label="Remove ${esc(r.category)}">&#10005;</button>
+        <label class="check counts"><input type="checkbox" name="counts"${r.counts !== false ? ' checked' : ''}> Counts toward the monthly total</label>
       </div>`).join('')}
       <button type="button" data-act="addBudgetRow">Add a category</button>
-      <p class="sub">Total ${esc(L.money(total))} a month. Renaming a category here carries its purchases, stores and keywords along.</p>
+      <p class="sub">Total ${esc(L.money(total))} a month. Renaming a category here carries its purchases, stores and keywords along. A category that doesn't count shows in its own section under the main bar.</p>
       <button class="primary">Save</button>
     </form>`;
   }
@@ -477,11 +587,26 @@
 
   /* ---------------- popups ---------------- */
 
+  /**
+   * The one frame every bottom popup uses. The close button stays at the top
+   * left while the popup scrolls, and a swipe down closes it too (app.js wires
+   * the swipe from data-close). Closing is the same as Cancel: nothing is saved.
+   */
+  function sheet(o) {
+    const tag = o.form ? 'form' : 'div';
+    return `<div class="sheet" role="dialog" aria-label="${esc(o.label)}" data-close="${esc(o.close)}">
+      <${tag} class="sheet-body"${o.form ? ` data-form="${esc(o.form)}"` : ''}>
+        <header class="sheet-top"><button type="button" class="x" data-act="${esc(o.close)}" aria-label="Close">&#10005;</button>
+          <div class="sheet-title"><b>${esc(o.title)}</b>${o.sub ? `<span>${esc(o.sub)}</span>` : ''}</div></header>
+        ${o.body}
+      </${tag}></div>`;
+  }
+
   function dialog(state) {
     const d = state.dialog;
+    const frame = (label, title, body, form) => sheet({ label, close: 'closeDialog', title, body, form });
     if (d.kind === 'removals') {
-      return `<div class="sheet" role="dialog" aria-label="Categories in use"><form class="sheet-body" data-form="removals">
-        <header><b>Categories with purchases</b></header>
+      return frame('Categories in use', 'Categories with purchases', `
         <p class="sub">Pick what happens to each one's purchases. Nothing is saved until you tap Continue.</p>
         ${d.error ? `<p class="error">${esc(d.error)}</p>` : ''}
         ${d.inUse.map((u, i) => {
@@ -494,45 +619,41 @@
             <label class="radio"><input type="radio" name="how${i}" value="unsort"${moveTo.how === 'unsort' ? ' checked' : ''}> Set them all to waiting for a category</label>
           </fieldset>`;
         }).join('')}
-        <div class="buttons"><button type="button" data-act="closeDialog">Cancel</button><button class="primary">Continue</button></div>
-      </form></div>`;
+        <div class="buttons"><button type="button" data-act="closeDialog">Cancel</button><button class="primary">Continue</button></div>`, 'removals');
     }
     if (d.kind === 'moveConfirm') {
-      return `<div class="sheet" role="dialog" aria-label="Move purchases"><form class="sheet-body" data-form="moveConfirm">
-        <header><b>Move these purchases?</b></header>
+      return frame('Move purchases', 'Move these purchases?', `
         ${d.moves.map((m) => `<p>${esc(plural(m.purchases, 'purchase'))}, ${esc(L.money(m.total))} total, move from <b>${esc(m.from)}</b> to <b>${esc(m.to)}</b>.</p>`).join('')}
         ${d.moves.map((m, i) => (m.budget ? `<label class="check"><input type="checkbox" name="addBudget${i}"> Also add ${esc(m.from)}'s ${esc(L.money(m.budget, { whole: true }))} budget to ${esc(m.to)}</label>` : '')).join('')}
-        <div class="buttons"><button type="button" data-act="closeDialog">Cancel</button><button class="primary">Move them</button></div>
-      </form></div>`;
+        <div class="buttons"><button type="button" data-act="closeDialog">Cancel</button><button class="primary">Move them</button></div>`, 'moveConfirm');
     }
     if (d.kind === 'budgetsChanged') {
       const line = (c) => c.kind === 'added' ? `${esc(c.category)}: added, ${esc(c.now === null ? 'no budget' : L.money(c.now, { whole: true }))}`
         : c.kind === 'removed' ? `${esc(c.category)}: removed`
           : `${esc(c.category)}: ${esc(c.was === null ? 'no budget' : L.money(c.was, { whole: true }))} is now ${esc(c.now === null ? 'no budget' : L.money(c.now, { whole: true }))}`;
-      return `<div class="sheet" role="dialog" aria-label="Budgets changed"><div class="sheet-body">
-        <header><b>The budget list changed since you opened it</b></header>
+      return frame('Budgets changed', 'The budget list changed since you opened it', `
         <p class="sub">Someone changed it on the other phone or in the Sheet. Here's what's different now:</p>
         <ul class="changes">${d.changes.length ? d.changes.map((c) => `<li>${line(c)}</li>`).join('') : '<li>Only the order or names changed.</li>'}</ul>
         <p class="sub">Save mine anyway puts your whole list in place of theirs. Use the new list shows their changes so you can make yours again.</p>
-        <div class="buttons wrap"><button data-act="budgetsTakeNew">Use the new list</button><button class="primary" data-act="budgetsSaveAnyway">Save mine anyway</button></div>
-      </div></div>`;
+        <div class="buttons wrap"><button data-act="budgetsTakeNew">Use the new list</button><button class="primary" data-act="budgetsSaveAnyway">Save mine anyway</button></div>`);
     }
     if (d.kind === 'sorted') {
-      return `<div class="sheet" role="dialog" aria-label="Purchases sorted"><div class="sheet-body">
-        <header><b>${esc(d.text)}</b></header>
+      return frame('Purchases sorted', d.text, `
         <p class="sub">${d.list.length === 1 ? 'This purchase was' : 'These purchases were'} sorted${d.too ? ' too' : ''}. Tap one to see it.</p>
         <section class="list">${d.list.map((t) => `<button class="row" data-act="showPurchase" data-id="${esc(t.id)}" data-date="${esc(t.date)}">${esc(L.purchaseLine(t))} <span>&#8250;</span></button>`).join('')}</section>
         ${d.more ? `<p class="sub">And ${esc(plural(d.more, 'older one'))}.</p>` : ''}
-        <div class="buttons"><button class="primary" data-act="closeDialog">OK</button></div>
-      </div></div>`;
+        <div class="buttons"><button class="primary" data-act="closeDialog">OK</button></div>`);
     }
     if (d.kind === 'confirm') {
-      return `<div class="sheet" role="dialog" aria-label="${esc(d.title)}"><div class="sheet-body">
-        <header><b>${esc(d.title)}</b></header><p>${esc(d.text)}</p>
-        <div class="buttons"><button data-act="closeDialog">Cancel</button><button class="${d.danger ? 'danger' : 'primary'}" data-act="confirmDialog">${esc(d.ok)}</button></div>
-      </div></div>`;
+      return frame(d.title, d.title, `<p>${esc(d.text)}</p>
+        <div class="buttons"><button data-act="closeDialog">Cancel</button><button class="${d.danger ? 'danger' : 'primary'}" data-act="confirmDialog">${esc(d.ok)}</button></div>`);
     }
     return '';
+  }
+
+  /** The one line notice at the bottom. A new one replaces the last. Close button on its left, and a swipe sideways or down clears it. */
+  function toast(text) {
+    return `<div class="toast" role="alert" data-close="closeToast"><button type="button" class="x" data-act="closeToast" aria-label="Close">&#10005;</button><span>${esc(text)}</span></div>`;
   }
 
   const api = { page, esc, ordinal, TABS, SETTINGS };

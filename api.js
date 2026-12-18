@@ -13,7 +13,7 @@
   // Requests that change something. These are never tried twice by themselves,
   // since a second try of reviewAdd or importRows could add a purchase twice.
   const WRITES = [
-    'setCategory', 'assignStore', 'setAllowed', 'saveKeyword', 'deleteKeyword', 'deleteStore',
+    'setCategory', 'savePurchase', 'setColors', 'assignStore', 'setAllowed', 'saveKeyword', 'deleteKeyword', 'deleteStore',
     'setMonthStart', 'saveBudgets', 'importRows', 'sync', 'reviewDone', 'reviewIgnore', 'reviewAdd',
     'saveIgnore', 'deleteIgnore', 'signOut',
   ];

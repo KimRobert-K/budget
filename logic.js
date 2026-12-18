@@ -54,10 +54,24 @@
       let g = byDate[t.date];
       if (!g) { g = byDate[t.date] = { date: t.date, label: dateLabel(t.date, today), items: [], total: 0 }; groups.push(g); }
       g.items.push(t);
-      g.total = Math.round((g.total + t.amount) * 100) / 100;
+      if (!t.excluded) g.total = Math.round((g.total + t.amount) * 100) / 100; // an excluded purchase shows but adds nothing
     });
     groups.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
     return groups;
+  }
+
+  /**
+   * Which purchases a Purchases filter shows. A category shows purchases with
+   * any line in it; "waiting" shows money still waiting for a category;
+   * "excluded" shows excluded ones. Excluded purchases show only under Every
+   * category and Excluded.
+   */
+  function purchaseMatches(t, filter) {
+    if (!filter) return true;
+    if (filter === '__excluded') return !!t.excluded;
+    if (t.excluded) return false;
+    if (filter === '__unsorted') return t.waiting !== undefined ? !!t.waiting : !t.category;
+    return t.category === filter || (t.split || []).some((p) => p.category === filter);
   }
 
   /** How full a budget is: none (no budget set), ok, warn (80% or more), over. */
@@ -263,6 +277,136 @@
     return { shown: d > 10, ready: d >= PULL_READY, offset: Math.round(d / 2), label: d >= PULL_READY ? 'Let go to refresh' : 'Pull down to refresh' };
   }
 
+  /**
+   * Whether a swipe closes a popup or the notice. Down past SWIPE_CLOSE closes
+   * a popup scrolled to its top; the notice also closes sideways.
+   */
+  const SWIPE_CLOSE = 90;
+  function swipeCloses(dx, dy, o) {
+    o = o || {};
+    if (o.sideways && Math.abs(dx) >= SWIPE_CLOSE && Math.abs(dx) > Math.abs(dy)) return true;
+    return !!o.fromTop && dy >= SWIPE_CLOSE && dy > Math.abs(dx);
+  }
+
+  /* ---------------- colors (system 11) ---------------- */
+
+  // Five families of 8 colors, each checked so colors next to each other in
+  // the bar stay easy to tell apart, color blindness included, in light and
+  // dark mode. A category keeps its color by slot (1 to 8), not by its place
+  // in the bar, so adding or hiding one never repaints the others.
+  const PALETTES = {
+    bright: { name: 'Bright',
+      light: ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'],
+      dark: ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef', '#eb6263'] },
+    soft: { name: 'Soft',
+      light: ['#619dda', '#e5955d', '#59c0ad', '#cfb656', '#d688b4', '#79af6d', '#9784ce', '#d17273'],
+      dark: ['#5b97d3', '#d1834b', '#3ca694', '#b69d3a', '#c673a3', '#679c5b', '#927ccd', '#c86265'] },
+    earth: { name: 'Earth',
+      light: ['#20709f', '#779243', '#82558d', '#c36c36', '#24a5ab', '#9b4153', '#c3972a', '#2c845c'],
+      dark: ['#3682b2', '#7d9849', '#9764a3', '#ca723c', '#24a5ab', '#b95569', '#bd9121', '#3d936a'] },
+    jewel: { name: 'Jewel',
+      light: ['#0e5caf', '#c94c18', '#21a3bc', '#299236', '#673ba2', '#047b60', '#d49807', '#a72a68'],
+      dark: ['#337bd0', '#d75928', '#21a3bc', '#40a449', '#8a5fc9', '#109d7b', '#c58d04', '#c3457f'] },
+    contrast: { name: 'High contrast', stripes: true,
+      light: ['#024cb7', '#c96805', '#b73095', '#8b7b02', '#078ead', '#a92227', '#6e34b3', '#057743'],
+      dark: ['#4483eb', '#e1791b', '#cc4da9', '#b09c08', '#0da9cc', '#cf4040', '#9260da', '#29ac68'] },
+  };
+  const FAMILY_ORDER = ['bright', 'soft', 'earth', 'jewel', 'contrast'];
+  const UNSORTED_GRAY = { light: '#8a8f8c', dark: '#747b78' };
+
+  /**
+   * Each category's color: its saved slot, or else its place in the budget
+   * list (1st category slot 1, and so on; past 8 the colors repeat).
+   * rows: [{ category, color }]. Returns { name: { slot, hex } }.
+   */
+  function categoryColors(rows, family, dark) {
+    const pal = PALETTES[family] || PALETTES.bright;
+    const list = dark ? pal.dark : pal.light;
+    const out = {};
+    (rows || []).forEach((r, i) => {
+      const slot = r.color >= 1 && r.color <= 8 ? r.color : (i % 8) + 1;
+      out[r.category] = { slot, hex: list[slot - 1] };
+    });
+    return out;
+  }
+
+  /**
+   * The pieces of the big bar: one per category that counts and has spending,
+   * in budget list order, then categories no longer in the list, then
+   * Unsorted in gray. Widths are percents of the total budget, or of the
+   * spending when it is over. A category with a net refund gets no piece.
+   */
+  function barPieces(month, family, dark) {
+    const pal = PALETTES[family] || PALETTES.bright;
+    const colors = categoryColors((month.budgets || []).concat(month.separate || []), family, dark);
+    const lines = (month.budgets || []).concat(month.other || []);
+    const pieces = [];
+    lines.forEach((b, i) => {
+      if (!(b.spent > 0)) return;
+      const c = colors[b.category] || { hex: (dark ? pal.dark : pal.light)[(lines.length + i) % 8] };
+      pieces.push({ category: b.category, amount: b.spent, hex: c.hex });
+    });
+    const unc = month.uncategorized || { spent: 0 };
+    if (unc.spent > 0) pieces.push({ category: 'Unsorted', amount: unc.spent, hex: dark ? UNSORTED_GRAY.dark : UNSORTED_GRAY.light, unsorted: true });
+    const used = pieces.reduce((a, p) => a + p.amount, 0);
+    const budget = (month.totals && month.totals.budget) || 0;
+    const whole = Math.max(budget, used) || 1;
+    pieces.forEach((p, i) => {
+      p.pct = Math.round((p.amount / whole) * 10000) / 100;
+      p.stripes = !!pal.stripes && i % 2 === 1;
+    });
+    return { pieces, leftPct: Math.max(0, Math.round(((whole - used) / whole) * 10000) / 100), over: used > budget && budget > 0, budgetPct: budget && used > budget ? Math.round((budget / used) * 10000) / 100 : null };
+  }
+
+  /* ---------------- split lines (system 8) ---------------- */
+
+  /** A purchase's lines as the app shows them: the first line holds what isn't split off. Same rule as piecesOf_ in the script. */
+  function piecesOfPurchase(t) {
+    if (t.excluded) return [];
+    const parts = t.split || [];
+    const used = parts.reduce((a, p) => Math.round((a + p.amount) * 100) / 100, 0);
+    const left = Math.round((t.amount - used) * 100) / 100;
+    const out = parts.map((p) => ({ category: p.category, amount: p.amount }));
+    if (left !== 0 || !parts.length) out.unshift({ category: t.category || '', amount: left });
+    return out;
+  }
+
+  /**
+   * The split lines as you fill them in. lines: [{ amount: text, category }].
+   * A line counts once it has both an amount and a category; its amount comes
+   * out of the first line. Clearing a line's amount gives it back. There is
+   * always one empty line at the end. The first line can't go below 0, so a
+   * line that would take more than is left gets an error and nothing saves.
+   */
+  function splitState(total, lines) {
+    const sign = total < 0 ? -1 : 1;
+    const whole = Math.abs(total);
+    let used = 0;
+    let error = '';
+    const kept = (lines || []).filter((l) => String(l.amount || '').trim() !== '' || l.category);
+    const out = kept.map((l) => {
+      const amount = parseMoney(l.amount);
+      const line = { amount: l.amount, category: l.category || '', filled: false, error: '' };
+      if (String(l.amount || '').trim() === '') return line;
+      if (amount === null || amount <= 0) { line.error = 'Type an amount, like 30 or 12.50.'; return line; }
+      if (!line.category) { line.error = 'Pick a category for this line.'; return line; }
+      if (Math.round((used + amount) * 100) > Math.round(whole * 100)) {
+        line.error = 'That is more than is left. ' + money(Math.round((whole - used) * 100) / 100) + ' is left on the first line.';
+        error = line.error;
+        return line;
+      }
+      used = Math.round((used + amount) * 100) / 100;
+      line.filled = true;
+      line.value = amount * sign;
+      return line;
+    });
+    out.push({ amount: '', category: '', filled: false, error: '' });
+    const first = Math.round((whole - used) * 100) / 100 * sign;
+    const parts = out.filter((l) => l.filled).map((l) => ({ amount: l.value, category: l.category }));
+    const unfinished = out.some((l) => l.error);
+    return { first, lines: out, parts, error: error || (unfinished ? out.find((l) => l.error).error : '') };
+  }
+
   /* ---------------- card activity files (CSV) ---------------- */
 
   function parseCsv(text) {
@@ -397,8 +541,8 @@
   }
 
   const api = {
-    todayIso, monthKey, shiftMonth, monthLabel, money, dateLabel, groupByDate, budgetLevel,
-    daysLeft, periodRange, periodKey, periodLabel, alwaysLabel, checkApiUrl, readSetupHash, googleSignInUrl, readGoogleReturn, decodeIdToken, randomCode, purchaseLine, budgetChanges, pullState, PULL_READY, parseCsv, parseMoney, parseAnyDate, readCardFile,
+    todayIso, monthKey, shiftMonth, monthLabel, money, dateLabel, groupByDate, purchaseMatches, budgetLevel,
+    daysLeft, periodRange, periodKey, periodLabel, alwaysLabel, checkApiUrl, readSetupHash, googleSignInUrl, readGoogleReturn, decodeIdToken, randomCode, purchaseLine, budgetChanges, pullState, PULL_READY, swipeCloses, SWIPE_CLOSE, PALETTES, FAMILY_ORDER, UNSORTED_GRAY, categoryColors, barPieces, splitState, piecesOfPurchase, parseCsv, parseMoney, parseAnyDate, readCardFile,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.BudgetLogic = api;

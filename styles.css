@@ -91,8 +91,13 @@ header.plain .back { border: none; background: none; color: var(--brand); paddin
   background: var(--bg); width: 100%; max-height: 92vh; overflow-y: auto; border-radius: 16px 16px 0 0;
   padding: 16px 14px calc(16px + env(safe-area-inset-bottom)); max-width: 640px; margin: 0 auto; display: grid; gap: 10px;
 }
-.sheet-body header { display: grid; gap: 2px; }
-.sheet-body header span { color: var(--muted); font-size: 14px; }
+.sheet-body { padding-top: 0; transition: transform 0.15s; }
+/* The close button stays at the top left while a long popup scrolls under it. */
+.sheet-top { position: sticky; top: 0; z-index: 1; background: var(--bg); display: flex; gap: 10px; align-items: flex-start; padding: 12px 0 8px; }
+.sheet-top::before { content: ''; position: absolute; top: 5px; left: 50%; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: var(--line); }
+.sheet-title { display: grid; gap: 2px; padding-top: 6px; }
+.sheet-title span { color: var(--muted); font-size: 14px; }
+.x { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 18px; font-size: 16px; line-height: 1; }
 .cats { display: flex; flex-wrap: wrap; gap: 8px; }
 .cat small { opacity: 0.8; font-size: 12px; }
 .showall { border: none; background: none; color: var(--brand); text-align: left; padding: 4px 0; }
@@ -121,8 +126,9 @@ legend { color: var(--muted); font-size: 14px; padding: 0 4px; }
 .toast {
   position: fixed; left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom)); max-width: 616px; margin: 0 auto;
   background: #222; color: #fff; padding: 12px 14px; border-radius: 12px; z-index: 20; font-size: 15px;
-  animation: fade 6s forwards;
+  animation: fade 6s forwards; display: flex; gap: 10px; align-items: center; transition: transform 0.15s;
 }
+.toast .x { width: 30px; height: 30px; background: transparent; color: #fff; border-color: rgba(255, 255, 255, 0.4); }
 @keyframes fade { 0%, 85% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
 .busy { position: fixed; top: 0; left: 0; right: 0; height: 3px; background: var(--brand); animation: load 1s infinite alternate; z-index: 30; }
 @keyframes load { from { opacity: 0.3; } to { opacity: 1; } }
@@ -143,3 +149,57 @@ legend { color: var(--muted); font-size: 14px; padding: 0 4px; }
 .pull.shown { transform: translateY(0); }
 .pull.ready { color: var(--brand); font-weight: 600; }
 .slow { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 6px 12px; font-size: 14px; z-index: 31; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+
+/* ---------------- round 2 ---------------- */
+
+/* The big bar: one colored piece per category, gray for Unsorted, the empty end is what's left. */
+.sbar { position: relative; display: flex; gap: 2px; height: 14px; margin: 8px 0 4px; background: var(--line); border-radius: 7px; overflow: hidden; }
+.sbar .seg { flex: none; height: 100%; padding: 0; border: none; border-radius: 0; background: var(--c); min-width: 3px; }
+.sbar .seg.on { outline: 2px solid var(--text, #222); outline-offset: -2px; }
+.sbar.over { background: transparent; }
+.budget-mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--text, #222); }
+.stripes { background-image: repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.45) 0 3px, transparent 3px 7px) !important; }
+.seg-tip { font-size: 14px; margin: 2px 0; }
+.key { list-style: none; padding: 0; margin: 6px 0; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--muted); }
+.key li { display: flex; align-items: center; }
+.cdot { display: inline-block; width: 10px; height: 10px; border-radius: 5px; margin-right: 6px; vertical-align: middle; background-color: var(--c); flex: none; }
+@media (prefers-color-scheme: dark) {
+  .sbar .seg, .cdot { background-color: var(--cd); }
+  .sbar .seg { background: var(--cd); }
+}
+
+/* Tracked separately: categories that don't count toward the monthly total. */
+.separate { margin-top: 18px; }
+.separate h2 { font-size: 16px; margin: 0 0 2px; }
+
+/* Purchases: excluded ones are grayed, notes show under the line. */
+.tx.excluded { opacity: 0.55; }
+.tx.excluded .amt { text-decoration: line-through; }
+.excl { color: var(--muted); }
+.tx .note { grid-column: 1 / -1; font-size: 13px; color: var(--muted); font-style: italic; }
+.excl-box { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 0; }
+
+/* The picker: split lines, note, exclude. */
+textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: inherit; }
+.quiet { background: none; border: none; color: var(--brand); text-align: left; padding: 6px 0; }
+.danger-text { color: #c0392b; }
+@media (prefers-color-scheme: dark) { .danger-text { color: #ff7b6b; } }
+.split { display: grid; gap: 6px; }
+.split-line { display: grid; grid-template-columns: 110px 1fr; gap: 6px; align-items: center; }
+.split-line.first { grid-template-columns: 1fr auto; padding: 4px 2px; }
+.split-line .error { grid-column: 1 / -1; margin: 0; font-size: 13px; }
+
+/* Budgets editor: the counts switch under each row. */
+.budget-row .counts { grid-column: 1 / -1; font-size: 14px; color: var(--muted); margin: -2px 0 6px; }
+
+/* Colors page */
+.sec { font-size: 15px; margin: 14px 0 6px; color: var(--muted); }
+.family { display: grid !important; gap: 6px; }
+.family.on { border-color: var(--brand); }
+.swatches { display: flex; gap: 2px; }
+.swatches .cdot { width: 22px; height: 14px; border-radius: 3px; margin: 0; }
+.slot-pick { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 4px 12px; }
+.slot { width: 40px; height: 40px; padding: 0; border-radius: 20px; display: flex; align-items: center; justify-content: center; }
+.slot .cdot { width: 24px; height: 24px; border-radius: 12px; margin: 0; }
+.slot.on { outline: 2px solid var(--brand); }
+.slot.auto { width: auto; padding: 0 12px; font-size: 13px; }
