@@ -27,6 +27,12 @@
     return MONTHS[m - 1] + ' ' + y;
   }
 
+  /** "2026-11" gives "Nov": the short name on the month arrows. */
+  function monthShort(key) {
+    const m = Number(key.split('-')[1]);
+    return MONTHS[m - 1].slice(0, 3);
+  }
+
   function money(n, opts = {}) {
     const v = Number(n) || 0;
     const s = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -72,6 +78,97 @@
     if (t.excluded) return false;
     if (filter === '__unsorted') return t.waiting !== undefined ? !!t.waiting : !t.category;
     return t.category === filter || (t.split || []).some((p) => p.category === filter);
+  }
+
+  /* ---------------- the shared filters (layout redesign) ---------------- */
+
+  /**
+   * Every doorway into Purchases (a category line, the Needs attention card,
+   * a pill on a purchase card, a rough sort group) sets these same filters.
+   * The month is not one of them: it is always set, and changes with the arrows.
+   *   attention: '' | 'all' | 'cat' | 'check' | 'confirm'
+   *   category:  '' | a category | '__excluded'
+   *   store:     '' | a store name as the purchase card shows it
+   *   tag:       '' | 'shortcut' | 'By store' | 'Rough sort: Gas' and the like
+   */
+  const NO_FILTERS = Object.freeze({ attention: '', category: '', store: '', tag: '' });
+  const ROUGH_PREFIX = 'Rough sort: ';
+
+  function cleanFilters(f) {
+    const out = Object.assign({}, NO_FILTERS);
+    Object.keys(NO_FILTERS).forEach((k) => { if (f && typeof f[k] === 'string') out[k] = f[k]; });
+    return out;
+  }
+
+  /** The store name a purchase card shows: its Store Key match, or the short name from the store text. */
+  function storeOf(t) {
+    return (t.picker && t.picker.store) || t.suggestion || t.merchant || '';
+  }
+
+  /** Which marker a purchase shows: 'cat' (yellow arrow, needs a category), 'confirm' (green check), or ''. */
+  function markerOf(t) {
+    if (t.excluded) return '';
+    if (t.waiting) return 'cat';
+    if (t.confirm) return 'confirm';
+    return '';
+  }
+
+  /** True when a catch up shortcut sorted this purchase (rough sort or totals by store). */
+  function isShortcut(t) {
+    const s = t.sortedBy || '';
+    return s.indexOf(ROUGH_PREFIX) === 0 || s === 'By store';
+  }
+
+  function matchesFilters(t, f) {
+    f = cleanFilters(f);
+    if (f.category === '__excluded') { if (!t.excluded) return false; }
+    else if (t.excluded && (f.attention || f.category || f.tag)) return false;
+    if (f.attention) {
+      const m = markerOf(t);
+      if (f.attention === 'check') return false; // emails to check are not purchases
+      if (f.attention === 'all' ? !m : m !== f.attention) return false;
+    }
+    if (f.category && f.category !== '__excluded' && !purchaseMatches(t, f.category)) return false;
+    if (f.store && storeOf(t) !== f.store) return false;
+    if (f.tag) {
+      if (f.tag === 'shortcut') { if (!isShortcut(t)) return false; }
+      else if ((t.sortedBy || '') !== f.tag) return false;
+    }
+    return true;
+  }
+
+  /** The filters as pills, in strip order, each with the words it shows. The month pill is drawn by the screen. */
+  function filterPills(f) {
+    f = cleanFilters(f);
+    const pills = [];
+    const att = { all: 'Needs attention', cat: 'Needs a category', check: 'Maybe not a purchase', confirm: 'To confirm' };
+    if (f.attention) pills.push({ key: 'attention', label: att[f.attention] || 'Needs attention', kind: f.attention });
+    if (f.category) pills.push({ key: 'category', label: f.category === '__excluded' ? 'Excluded' : f.category });
+    if (f.store) pills.push({ key: 'store', label: f.store });
+    if (f.tag) pills.push({ key: 'tag', label: f.tag === 'shortcut' ? 'Sorted the shortcut way' : f.tag });
+    return pills;
+  }
+
+  /**
+   * The month view for a month caught up with a shortcut: each row's share of
+   * what was spent, for the share bars. Rows come from the script (simple).
+   */
+  function simpleRows(rows) {
+    const total = (rows || []).reduce((s, r) => s + Math.max(0, r.total), 0);
+    return (rows || []).map((r) => Object.assign({}, r, { pct: total ? Math.round((Math.max(0, r.total) / total) * 1000) / 10 : 0 }));
+  }
+
+  /**
+   * Which page a sideways swipe moves to, or null. A swipe left from Budgets
+   * shows Purchases; a swipe right from Purchases shows Budgets. It needs 70px
+   * across and at least twice as far across as down.
+   */
+  const PAGE_SWIPE = 70;
+  function pageSwipe(tab, dx, dy) {
+    if (Math.abs(dx) < PAGE_SWIPE || Math.abs(dx) < 2 * Math.abs(dy)) return null;
+    if (dx < 0 && tab === 'budgets') return 'purchases';
+    if (dx > 0 && tab === 'purchases') return 'budgets';
+    return null;
   }
 
   /** How full a budget is: none (no budget set), ok, warn (80% or more), over. */
@@ -541,7 +638,8 @@
   }
 
   const api = {
-    todayIso, monthKey, shiftMonth, monthLabel, money, dateLabel, groupByDate, purchaseMatches, budgetLevel,
+    todayIso, monthKey, shiftMonth, monthLabel, monthShort, money, dateLabel, groupByDate, purchaseMatches, budgetLevel,
+    NO_FILTERS, ROUGH_PREFIX, cleanFilters, pageSwipe, PAGE_SWIPE, storeOf, markerOf, isShortcut, matchesFilters, filterPills, simpleRows,
     daysLeft, periodRange, periodKey, periodLabel, alwaysLabel, checkApiUrl, readSetupHash, googleSignInUrl, readGoogleReturn, decodeIdToken, randomCode, purchaseLine, budgetChanges, pullState, PULL_READY, swipeCloses, SWIPE_CLOSE, PALETTES, FAMILY_ORDER, UNSORTED_GRAY, categoryColors, barPieces, splitState, piecesOfPurchase, parseCsv, parseMoney, parseAnyDate, readCardFile,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

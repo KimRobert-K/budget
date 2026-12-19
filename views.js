@@ -13,11 +13,10 @@
   const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
   const opt = (value, label, selected) => `<option value="${esc(value)}"${selected ? ' selected' : ''}>${esc(label)}</option>`;
 
+  // The two pages along the top, like browser tabs. Settings is the gear beside them.
   const TABS = [
     ['budgets', 'Budgets'],
     ['purchases', 'Purchases'],
-    ['sort', 'To sort'],
-    ['settings', 'Settings'],
   ];
 
   /* ---------------- the frame around every screen ---------------- */
@@ -28,36 +27,68 @@
     return `
       ${state.banner ? `<div class="banner ${esc(state.banner.kind)}" role="status">${esc(state.banner.text)}</div>` : ''}
       <main id="screen">${body}</main>
-      ${inside ? tabBar(state) : ''}
-      ${state.picker ? picker(state) : ''}
+      ${state.picker && state.picker.mode === 'store' ? picker(state) : ''}
       ${state.dialog ? dialog(state) : ''}
       ${state.toast ? toast(state.toast) : ''}
       ${state.busy ? '<div class="busy" aria-label="Working"></div>' : ''}
       ${state.busy && state.slow ? '<div class="slow" role="status">Still working. The Sheet can take up to 15 seconds.</div>' : ''}`;
   }
 
-  function tabBar(state) {
-    const waiting = state.data ? state.data.uncategorized.count : 0;
-    return `<nav class="tabs">${TABS.map(([id, label]) =>
-      `<button data-act="tab" data-tab="${id}" class="${state.tab === id ? 'on' : ''}">${esc(label)}${id === 'sort' && waiting ? ` <span class="dot">${waiting}</span>` : ''}</button>`).join('')}</nav>`;
+  /** Budgets and Purchases along the top with the gear for Settings. Swiping sideways moves between them. */
+  function topTabs(state) {
+    // Reached by tapping into something (a category, a pill on a card)? Back sits at the left of the tabs.
+    const back = state.trail && state.trail.length ? `<button class="back tab-back" data-act="back" aria-label="Back">${ICONS.left}</button>` : '';
+    return `<div class="top">${back}
+      <nav class="tabs" aria-label="Pages">${TABS.map(([id, label]) =>
+        `<button data-act="tab" data-tab="${id}" class="${state.tab === id ? 'on' : ''}"${state.tab === id ? ' aria-current="page"' : ''}>${esc(label)}</button>`).join('')}</nav>
+      <button class="gear" data-act="openSettings" aria-label="Settings">${ICONS.gear}</button>
+    </div>`;
+  }
+
+  /**
+   * The one header every screen you tap into uses: Back at the top left,
+   * sticky, and the screen's name. Back returns to the screen you came from.
+   */
+  function backHeader(title, right) {
+    return `<header class="page-top"><button class="back" data-act="back">${ICONS.left} Back</button>
+      <h1>${esc(title)}</h1>${right || '<span></span>'}</header>`;
   }
 
   function screen(state) {
-    switch (state.tab) {
-      case 'purchases': return purchasesScreen(state);
-      case 'sort': return sortScreen(state);
-      case 'review': return reviewScreen(state);
-      case 'settings': return settingsScreen(state);
-      default: return budgetsScreen(state);
-    }
+    if (state.page === 'settings') return settingsScreen(state);
+    if (state.page === 'budget') return budgetEditor(state);
+    if (state.page === 'store') return storeRulePage(state);
+    if (state.page === 'review') return reviewScreen(state);
+    if (state.picker && state.picker.mode === 'purchase') return cardPage(state);
+    return topTabs(state) + `<div class="tab-body">${state.tab === 'purchases' ? purchasesScreen(state) : budgetsScreen(state)}</div>`;
   }
 
+  // Small line icons, drawn here so the app needs no icon files.
+  const svg = (d, w) => `<svg width="${w || 18}" height="${w || 18}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+  const ICONS = {
+    left: svg('<path d="M15 18l-6-6 6-6"></path>'),
+    right: svg('<path d="M9 18l6-6-6-6"></path>'),
+    arrow: svg('<path d="M5 12h14M13 6l6 6-6 6"></path>', 12),
+    check: svg('<path d="M5 12l5 5 9-10"></path>', 12),
+    gear: svg('<circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path>', 22),
+  };
+
+  /** The marker beside a purchase: yellow arrow needs a category, red ! to check, green check to confirm. Symbol and color together. */
+  function marker(kind) {
+    if (kind === 'cat') return `<span class="mark mk-cat" aria-label="Needs a category">${ICONS.arrow}</span>`;
+    if (kind === 'check') return '<span class="mark mk-check" aria-label="Maybe not a purchase">!</span>';
+    if (kind === 'confirm') return `<span class="mark mk-confirm" aria-label="To confirm">${ICONS.check}</span>`;
+    return '';
+  }
+
+  /** The month row, the same on both pages: arrows on each side of the month's name. */
   function monthHeader(state) {
     const startDay = state.data ? state.data.period.startDay : state.startDay;
+    const next = L.shiftMonth(state.month, 1);
     return `<header class="month">
-      <button data-act="month" data-step="-1" aria-label="Earlier month">&#8249;</button>
+      <button data-act="month" data-step="-1" aria-label="Earlier month, ${esc(L.monthLabel(L.shiftMonth(state.month, -1)))}">${ICONS.left}</button>
       <h1>${esc(L.periodLabel(state.month, startDay))}</h1>
-      <button data-act="month" data-step="1" aria-label="Later month">&#8250;</button>
+      <button data-act="month" data-step="1" aria-label="Later month, ${esc(L.monthLabel(next))}">${ICONS.right}</button>
     </header>`;
   }
 
@@ -77,11 +108,9 @@
   function budgetsScreen(state) {
     const d = state.data;
     if (!d) return monthHeader(state) + nothingYet(state);
+    if (d.shortcut) return monthHeader(state) + simpleMonth(state);
     const t = d.totals;
     const days = L.daysLeft(state.month, state.today, d.period.startDay);
-    const notice = state.reviewCount
-      ? `<button class="notice" data-act="tab" data-tab="review">${esc(plural(state.reviewCount, 'card alert email'))} couldn't be read. Tap to look.</button>`
-      : '';
     const family = d.colorFamily || 'bright';
     const colors = { light: L.categoryColors(d.budgets.concat(d.separate || []), family, false), dark: L.categoryColors(d.budgets.concat(d.separate || []), family, true) };
     const lines = d.budgets.concat(d.other).map((b) => budgetLine(b, colors)).join('');
@@ -90,14 +119,17 @@
           <p class="sub">${esc(L.money(t.separateSpent || 0))} this month. Not part of the total above.</p>
           <div class="lines">${d.separate.map((b) => budgetLine(b, colors)).join('')}</div></section>`
       : '';
-    const unsorted = d.uncategorized.count
-      ? `<button class="line unsorted" data-act="tab" data-tab="sort">
-          <span class="name">Waiting for a category</span>
+    const waiting = d.history ? 0 : d.uncategorized.count;
+    const unsorted = waiting
+      ? `<button class="line unsorted" data-act="filter" data-attention="cat">
+          <span class="name"><i class="cdot gray"></i>Needs a category</span>
           <span class="amt">${esc(L.money(d.uncategorized.spent))}</span>
           <span class="sub">${esc(plural(d.uncategorized.count, 'purchase'))}, ${esc(d.uncategorized.share)}% of spending. Tap to sort.</span>
         </button>`
       : '';
-    return `${monthHeader(state)}${notice}
+    const history = d.history
+      ? `<p class="note-line">Tracking started in ${esc(L.monthLabel(d.trackingStart))}. This month is kept as history, so nothing in it needs you.</p>` : '';
+    return `${monthHeader(state)}${attentionCard(state)}${history}
       <section class="total">
         <div class="big">${esc(L.money(t.spent))} <small>of ${esc(L.money(t.budget, { whole: true }))}</small></div>
         ${stackedBar(d, state)}
@@ -108,6 +140,65 @@
       ${separate}
       ${d.lastSync ? `<p class="foot">Last email check: ${esc(timeLabel(d.lastSync))}. Pull down to check now.</p>` : ''}`;
   }
+
+  /** How many of each kind need you this month. */
+  function attentionCounts(state) {
+    const d = state.data;
+    if (!d || d.history) return { cat: 0, check: 0, confirm: 0, total: 0 };
+    const a = d.attention || { needCategory: d.uncategorized ? d.uncategorized.count : 0, confirm: 0 };
+    const check = state.reviewCount || 0;
+    return { cat: a.needCategory, check, confirm: a.confirm, total: a.needCategory + check + a.confirm };
+  }
+
+  /**
+   * The yellow card at the top of Budgets: how many purchases need you, by
+   * kind. Tapping it opens Purchases showing just those, or, when more wait
+   * than the catch up limit, asks how to catch up first.
+   */
+  function attentionCard(state) {
+    const n = attentionCounts(state);
+    if (!n.total) return '';
+    const bit = (k, text) => (n[k] ? `<span class="kind">${marker(k)}${esc(text)}</span>` : '');
+    return `<button class="attention" data-act="attention">
+      <span class="head">${esc(plural(n.total, 'purchase'))} need${n.total === 1 ? 's' : ''} attention ${ICONS.right}</span>
+      <span class="kinds">${bit('cat', n.cat + ' need a category')}${bit('check', n.check + ' to check')}${bit('confirm', n.confirm + ' to confirm')}</span>
+    </button>`;
+  }
+
+  /**
+   * The simple month view, shared by both catch up shortcuts: the month's
+   * total against its total budget, then a total for each rough sort group or
+   * each store, with a share bar. Only the total shows over budget.
+   */
+  function simpleMonth(state) {
+    const d = state.data;
+    const t = d.totals;
+    const rough = d.shortcut === 'rough';
+    const rows = L.simpleRows(d.simple);
+    const tagged = d.transactions.filter((x) => L.isShortcut(x)).length;
+    const name = L.monthLabel(state.month).split(' ')[0];
+    return `<p class="mode-line">${rough ? 'Rough sort' : 'Totals by store'}</p>
+      <section class="total">
+        <div class="big">${esc(L.money(t.spent))} <small>of ${esc(L.money(t.budget, { whole: true }))}</small></div>
+        <span class="bar ${t.over > 0 ? 'over' : 'ok'}"><i style="width:${t.budget ? Math.min(100, Math.round((t.spent / t.budget) * 100)) : 0}%"></i></span>
+        <div class="sub">${t.over > 0 ? `<b class="over">${esc(L.money(t.over))} over</b> your ${esc(L.money(t.budget, { whole: true }))} budget` : `${esc(L.money(t.left))} left of ${esc(L.money(t.budget, { whole: true }))}`}</div>
+      </section>
+      <p class="sub">${rough
+        ? `${esc(plural(tagged, 'purchase was', 'purchases were'))} rough sorted and tagged that way. Nothing waits on you. Tap a group to sort its purchases by hand whenever you like.`
+        : 'Nothing was sorted this month. These are your totals at each store.'}</p>
+      <section class="lines simple"><h2>${rough ? 'By group' : 'By store'}</h2>
+        ${rows.map((r) => `<button class="line" data-act="filter" ${rough ? `data-tag="${esc(ROUGH_GROUPS.indexOf(r.name) >= 0 ? L.ROUGH_PREFIX + r.name : '')}" data-category="${esc(ROUGH_GROUPS.indexOf(r.name) >= 0 ? '' : r.name)}"` : `data-store="${esc(r.other ? '' : r.name)}" data-tag="By store"`}>
+          <span class="name">${esc(r.other ? `Other stores (${r.stores})` : r.name)}</span>
+          <span class="amt">${esc(L.money(r.total))}</span>
+          <span class="bar ok"><i style="width:${r.pct}%"></i></span>
+        </button>`).join('')}
+      </section>
+      <div class="buttons wrap">
+        <button data-act="filter" data-tag="shortcut">Sort ${esc(name)} by hand</button>
+        <button class="quiet" data-act="undoCatchUp">Undo the ${rough ? 'rough sort' : 'store totals'}</button>
+      </div>`;
+  }
+  const ROUGH_GROUPS = ['Stores', 'Eating out', 'Gas', 'Misc / unknown'];
 
   /** The colored dot for a category, in its light and dark mode color. */
   function swatch(name, colors) {
@@ -162,99 +253,155 @@
 
   /* ---------------- Purchases ---------------- */
 
+  /**
+   * One list of the month's purchases. Filters show as pills along the top:
+   * the month first (it has no ✕; the arrows change it), then any others, each
+   * with a ✕. Needs attention can be added with one tap.
+   */
   function purchasesScreen(state) {
     const d = state.data;
     if (!d) return monthHeader(state) + nothingYet(state);
-    const f = state.filter || '';
-    const cats = d.categories.concat(d.other.map((o) => o.category));
-    const list = d.transactions.filter((t) => L.purchaseMatches(t, f));
-    const excluded = d.transactions.some((t) => t.excluded);
+    const f = L.cleanFilters(state.filters);
+    const list = d.transactions.filter((t) => L.matchesFilters(t, f));
     const groups = L.groupByDate(list, state.today);
-    return `${monthHeader(state)}
-      <label class="filter">Show <select data-act="filterSelect">
-        ${opt('', 'Every category', !f)}${opt('__unsorted', 'Waiting for a category', f === '__unsorted')}
-        ${cats.map((c) => opt(c, c, f === c)).join('')}
-        ${excluded || f === '__excluded' ? opt('__excluded', 'Excluded', f === '__excluded') : ''}
-      </select></label>
-      ${groups.length ? groups.map((g) => `<section class="day"><h2>${esc(g.label)} <span>${esc(L.money(g.total))}</span></h2>
-        ${g.items.map((t) => purchaseRow(t, state.highlight)).join('')}</section>`).join('') : '<p class="empty">No purchases here.</p>'}`;
+    const n = attentionCounts(state);
+    const pills = L.filterPills(f);
+    const strip = `<div class="pills" role="list">
+      <span class="pill month" role="listitem">${esc(L.periodLabel(state.month, d.period.startDay))}</span>
+      ${pills.map((p) => `<span class="pill on" role="listitem">${p.kind ? marker(p.kind) : ''}${esc(p.label)}<button class="pill-x" data-act="dropFilter" data-key="${p.key}" aria-label="Stop filtering by ${esc(p.label)}">&#10005;</button></span>`).join('')}
+      ${!f.attention && n.total ? `<button class="pill add" data-act="filter" data-attention="all" data-keep="1">+ Needs attention <b>${n.total}</b></button>` : ''}
+    </div>`;
+    // Under Needs attention, the kinds can be narrowed with one tap each.
+    const kinds = f.attention ? `<div class="kinds-row">${[['all', 'All'], ['cat', 'Needs a category'], ['check', 'Maybe not a purchase'], ['confirm', 'Confirm']]
+      .filter(([k]) => k === 'all' || n[k])
+      .map(([k, label]) => `<button class="kind-btn${f.attention === k ? ' on' : ''}" data-act="filter" data-attention="${k}" data-keep="1">${k === 'all' ? '' : marker(k)}${esc(label)}</button>`).join('')}</div>` : '';
+    const checks = (!f.attention || f.attention === 'all' || f.attention === 'check') && !f.category && !f.store && !f.tag && !d.history
+      ? reviewRows(state) : '';
+    const budgetLink = f.category && f.category !== '__excluded' && d.categories.indexOf(f.category) >= 0
+      ? categoryHead(d, f.category) : '';
+    const empty = f.attention && !list.length && !checks ? '<p class="empty">Nothing needs attention right now.</p>'
+      : !list.length && !checks ? '<p class="empty">No purchases here.</p>' : '';
+    return `${monthHeader(state)}${strip}${kinds}${f.attention ? lookButton() : ''}${budgetLink}${checks}
+      ${groups.map((g) => `<section class="day"><h2>${esc(g.label)} <span>${esc(L.money(g.total))}</span></h2>
+        ${g.items.map((t) => purchaseRow(t, state, colorsOf(d))).join('')}</section>`).join('')}${empty}`;
   }
 
-  function purchaseRow(t, highlight) {
+  /** The category's budget line above its purchases, with the way into its budget editor. */
+  function categoryHead(d, name) {
+    const b = d.budgets.concat(d.separate || []).find((x) => x.category === name);
+    if (!b) return '';
+    return `<div class="cat-head"><span>${esc(L.money(b.spent))} of ${b.budget === null ? 'no budget' : esc(L.money(b.budget, { whole: true }))}${b.temp ? ` &middot; Temporary, month ${b.temp.month}/${b.temp.of}` : ''}</span>
+      <button class="quiet" data-act="openBudget" data-category="${esc(name)}">Edit budget</button></div>`;
+  }
+
+  function colorsOf(d) {
+    const family = d.colorFamily || 'bright';
+    const all = d.budgets.concat(d.separate || []);
+    return { light: L.categoryColors(all, family, false), dark: L.categoryColors(all, family, true) };
+  }
+
+  /** Card alert emails that couldn't be read, shown as rows to check with a red !. */
+  function reviewRows(state) {
+    const rows = state.review || [];
+    if (!rows.length) return '';
+    return `<section class="day"><h2>Emails to check</h2>${rows.map((r) => `<button class="tx to-check" data-act="openReview" data-id="${esc(r.id)}">
+      <span class="name">${marker('check')}${esc(r.subject)}</span>
+      <span class="sub">Maybe not a purchase &middot; ${esc(L.dateLabel(r.received, state.today))}</span>
+    </button>`).join('')}</section>`;
+  }
+
+  /** What Mixed purchases a store is set to, as the purchase lists show it. */
+  function mixedLabel(t) {
+    const level = t.picker && t.picker.level;
+    if (!t.picker || !t.picker.known) return t.waiting ? 'new store' : '';
+    return level === 'often' ? 'Mixed: often' : level === 'sometimes' ? 'Mixed: sometimes' : '';
+  }
+
+  function purchaseRow(t, state, colors) {
     const parts = t.split && t.split.length ? L.piecesOfPurchase(t) : null;
+    const m = L.markerOf(t);
+    const tag = L.isShortcut(t) ? t.sortedBy : '';
+    const mixed = mixedLabel(t);
     const where = t.excluded ? '<b class="excl">Excluded</b>'
       : parts ? `Split: ${parts.map((p) => `${p.category ? esc(p.category) : '<b class="wait">waiting</b>'} ${esc(L.money(p.amount))}`).join(', ')}`
-        : t.category ? esc(t.category) : '<b class="wait">Pick a category</b>';
-    return `<button class="tx${highlight === t.id ? ' hl' : ''}${t.excluded ? ' excluded' : ''}" data-act="pick" data-id="${esc(t.id)}">
-      <span class="name">${esc(t.merchant)}</span>
-      <span class="amt${t.amount < 0 ? ' refund' : ''}">${esc(L.money(t.amount))}</span>
-      <span class="sub">${where}${t.card ? ` &middot; card ${esc(t.card)}` : ''}</span>
-      ${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}
-    </button>`;
+        : t.category ? esc(t.category) : tag ? esc(tag) : '<b class="wait">Needs a category</b>';
+    const dot = t.category && colors ? swatch(t.category, colors) : '<i class="cdot gray"></i>';
+    return `<div class="tx-row${state.highlight === t.id ? ' hl' : ''}">
+      <button class="tx${t.excluded ? ' excluded' : ''}${m ? ' mk-' + m : ''}" data-act="pick" data-id="${esc(t.id)}">
+        <span class="name">${dot}${esc(t.merchant)}</span>
+        <span class="amt${t.amount < 0 ? ' refund' : ''}">${esc(L.money(t.amount))}</span>
+        <span class="sub">${where}${mixed ? ` &middot; ${esc(mixed)}` : ''}${t.card ? ` &middot; card ${esc(t.card)}` : ''}</span>
+        ${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}
+      </button>
+      ${m === 'confirm' ? `<button class="looks-right" data-act="confirm" data-id="${esc(t.id)}">${marker('confirm')}Looks right</button>` : m ? marker(m) : ''}
+    </div>`;
   }
 
-  /* ---------------- To sort: one at a time, or by store ---------------- */
+  /* ---------------- the purchase card ---------------- */
 
-  // The ways to sort, as buttons along the top. Add a row here for a new one.
-  const SORT_MODES = [
-    ['one', 'One at a time'],
-    ['stores', 'By store'],
-  ];
-
-  function sortScreen(state) {
-    const mode = SORT_MODES.some((m) => m[0] === state.sortView) ? state.sortView : 'one';
-    const modes = `<nav class="modes" role="tablist" aria-label="How to sort">${SORT_MODES.map(([id, label]) =>
-      `<button role="tab" data-act="sortView" data-view="${id}" aria-selected="${mode === id}" class="${mode === id ? 'on' : ''}">${esc(label)}</button>`).join('')}</nav>`;
-    return `<header class="plain"><h1>To sort</h1></header>${lookButton()}${modes}${mode === 'stores' ? storesView(state) : oneAtATime(state)}`;
-  }
-
-  function oneAtATime(state) {
-    const d = state.data;
-    if (!d) return nothingYet(state);
-    const waiting = d.transactions.filter((t) => L.purchaseMatches(t, '__unsorted'));
-    if (!waiting.length) {
-      return `<p class="empty">Nothing waiting in ${esc(L.periodLabel(state.month, d.period.startDay))}.</p>
-        <p class="center"><button data-act="sortView" data-view="stores">See every month by store</button></p>`;
-    }
-    const t = waiting[0];
-    return `<p class="count">${esc(plural(waiting.length, 'purchase'))} waiting in ${esc(L.periodLabel(state.month, d.period.startDay))}</p>
-      <section class="card">
-        <div class="name">${esc(t.merchant)}</div>
-        <div class="big">${esc(L.money(t.amount))}</div>
-        <div class="sub">${esc(L.dateLabel(t.date, state.today))}${t.card ? ` &middot; card ${esc(t.card)}` : ''}</div>
-        ${t.picker && t.picker.suggest ? `<div class="suggest">Suggested: ${esc(t.picker.suggest)}</div>` : ''}
-        <button class="primary" data-act="pick" data-id="${esc(t.id)}">Pick a category</button>
-      </section>`;
-  }
-
-  function storesView(state) {
-    const u = state.unsorted;
-    if (!u) return state.loading ? '<p class="empty">Loading...</p>' : '<p class="center"><button data-act="loadUnsorted">Load stores</button></p>';
-    if (!u.stores.length) return '<p class="empty">Every purchase has a category.</p>';
-    return `<p class="count">Stores with purchases waiting, from every month</p>
-      ${u.stores.map((g, i) => `<button class="tx" data-act="pickStore" data-index="${i}">
-        <span class="name">${esc(g.match)}</span>
-        <span class="amt">${esc(L.money(g.total))}</span>
-        <span class="sub">${esc(plural(g.count, 'purchase'))}${g.picker && g.picker.ask ? ' &middot; asks each time' : ''}${g.picker && g.picker.suggest ? ` &middot; suggested ${esc(g.picker.suggest)}` : ''}</span>
-      </button>`).join('')}`;
-  }
-
-  /* ---------------- the category picker ---------------- */
-
-  function picker(state) {
+  /**
+   * Tapping a purchase opens its card: store, date and amount, pills that
+   * open Purchases with that filter (month, category, store), the Temporary
+   * button when the category has one, the confirm line, the categories, the
+   * store's rule, note, split and exclude. Back returns to the list.
+   */
+  function cardPage(state) {
     const p = state.picker;
+    const d = state.data;
+    const t = d && d.transactions.find((x) => x.id === p.id);
     const info = p.info || { store: p.title, known: false, ask: false, suggest: '', allowed: [] };
+    const b = d && p.current ? d.budgets.concat(d.separate || []).find((x) => x.category === p.current) : null;
+    const colors = d ? colorsOf(d) : null;
+    const tags = `<div class="pills tags">
+      <button class="pill" data-act="tagFilter" data-key="month">${esc(L.periodLabel(state.month, d ? d.period.startDay : state.startDay))}</button>
+      ${p.current ? `<button class="pill" data-act="tagFilter" data-key="category" data-value="${esc(p.current)}">${colors ? swatch(p.current, colors) : ''}${esc(p.current)}</button>` : ''}
+      <button class="pill" data-act="tagFilter" data-key="store" data-value="${esc(L.storeOf(t || { picker: info }))}">${esc(L.storeOf(t || { picker: info }))}</button>
+      ${t && L.isShortcut(t) ? `<button class="pill" data-act="tagFilter" data-key="tag" data-value="${esc(t.sortedBy)}">${esc(t.sortedBy)}</button>` : ''}
+    </div>`;
+    const temp = b && b.temp ? `<button class="temp-btn" data-act="openBudget" data-category="${esc(b.category)}">Temporary, month ${b.temp.month}/${b.temp.of} <span>Edit</span></button>` : '';
+    const confirmBox = t && t.confirm && !p.excluded ? `<div class="confirm-box">${marker('confirm')}<span>I put this in ${esc(t.category)} for you. Confirm it or pick another.</span>
+      <button class="primary" data-act="confirm" data-id="${esc(t.id)}">Looks right</button></div>` : '';
+    const head = `<section class="card-head">
+      <div class="name">${esc(p.title)}</div>
+      <div class="sub">${esc(p.when || '')}</div>
+      <div class="big">${esc(L.money(p.amount))}</div>
+      ${tags}${temp}</section>`;
+    const buttons = `<div class="buttons sticky-bottom"><button data-act="closePicker">Cancel</button><button class="primary" data-act="savePick">Save</button></div>`;
+    const error = p.error ? `<p class="error">${esc(p.error)}</p>` : '';
+    if (p.excluded) {
+      return `${backHeader('Purchase')}<div class="page-body">${head}
+        <p class="excl-box"><b>Excluded.</b> This purchase stays in the Sheet but counts nowhere.</p>
+        ${noteBox(p)}${error}
+        <button class="quiet" data-act="unexcludePick">Count this purchase again</button></div>${buttons}`;
+    }
+    const rule = info.known
+      ? `<button class="row rule-row" data-act="openStore">${esc(info.store)}, mixed purchases here? <b>${esc(LEVEL_NAMES[info.level] || 'Never')}</b> ${ICONS.right}</button>` : '';
+    return `${backHeader('Purchase')}<div class="page-body">${head}${confirmBox}
+      <h2 class="label">Category</h2>
+      ${categoryChoices(p, info)}
+      ${rule}
+      ${noteBox(p)}
+      ${splitBox(p)}
+      <button class="quiet danger-text" data-act="excludePick">Exclude this purchase</button>
+      ${error}</div>${buttons}`;
+  }
+  const LEVEL_NAMES = { often: 'Often', sometimes: 'Sometimes', never: 'Never' };
+
+  /**
+   * The category buttons, Show all, and what to do with the store: the
+   * Always checkbox for a store in the Store Key, or the three choices for a
+   * new store (or one that asks each time). Shared by the purchase card and
+   * the store popup.
+   */
+  function categoryChoices(p, info) {
     const standard = info.allowed && info.allowed.length && !p.showAll ? info.allowed : null;
     const cats = standard || p.categories;
     const pickOne = (c) => `<button class="cat${p.chosen === c ? ' on' : ''}" data-act="choose" data-category="${esc(c)}">${esc(c)}${info.suggest === c ? ' <small>suggested</small>' : ''}</button>`;
     const leaveUnsorted = p.mode === 'purchase' && p.current
       ? `<button class="cat${p.chosen === '' ? ' on' : ''}" data-act="choose" data-category="">Clear selection</button>` : '';
     const showAll = standard
-      ? `<button class="showall" data-act="showAll">Show all &#9662;</button>`
+      ? `<button class="showall" data-act="showAll">Show all categories &#9662;</button>`
       : (info.allowed && info.allowed.length ? `<button class="showall" data-act="showAll">Standard options only &#9652;</button>` : '');
-
-    // A store already in the Store Key, and not asking each time, gets the
-    // checkbox. A new store, or one that asks each time, gets the three choices.
     let choices;
     if (info.known && !info.ask && p.mode === 'purchase') {
       choices = tickLine(`<input type="checkbox" data-act="alwaysBox"${p.choice === 'always' ? ' checked' : ''}>`,
@@ -273,46 +420,75 @@
       ? `<fieldset class="ticks"><legend>Categories ${esc(info.store)} could be</legend>
           ${p.categories.map((c) => tickLine(`<input type="checkbox" data-act="tick" value="${esc(c)}"${p.ticked.indexOf(c) >= 0 ? ' checked' : ''}>`, esc(c))).join('')}
         </fieldset>` : '';
-    const buttons = `<div class="buttons"><button data-act="closePicker">Cancel</button><button class="primary" data-act="savePick">Save</button></div>`;
-    const error = p.error ? `<p class="error">${esc(p.error)}</p>` : '';
-    if (p.mode === 'purchase' && p.excluded) {
-      return sheet({
-        label: 'Excluded purchase', close: 'closePicker', title: p.title, sub: p.subtitle,
-        body: `<p class="excl-box"><b>Excluded.</b> This purchase stays in the Sheet but counts nowhere.</p>
-          ${noteBox(p)}${error}
-          <button class="quiet" data-act="unexcludePick">Count this purchase again</button>
-          ${buttons}`,
-      });
-    }
-    const extra = p.mode === 'purchase' ? moreOptions(p) : '';
-    return sheet({
-      label: 'Pick a category', close: 'closePicker', title: p.title, sub: p.subtitle,
-      body: `<div class="cats">${cats.map(pickOne).join('')}${leaveUnsorted}</div>
-        ${showAll}
-        ${choices}${storeText}${ticks}
-        ${extra}
-        ${error}
-        ${buttons}`,
-    });
+    return `<div class="cats">${cats.map(pickOne).join('')}${leaveUnsorted}</div>${showAll}${choices}${storeText}${ticks}`;
   }
 
+  /* ---------------- budget editor ---------------- */
+
   /**
-   * Note, split and exclude sit behind one "More options" row. A note or a
-   * split the purchase already has shows outside it, so nothing is hidden.
+   * One category's budget: the amount, the Temporary switch that slides open
+   * "for ___ months" with where it goes back to, and Counts toward budget.
+   * Saving changes the month on screen and the months after it.
    */
-  function moreOptions(p) {
-    const hasNote = !!(p.note || (p.was && p.was.note));
-    const hasSplit = !!p.splitOpen;
-    const shown = `${hasSplit ? splitBox(p) : ''}${hasNote ? noteBox(p) : ''}`;
-    if (!p.moreOpen) {
-      const left = [hasNote ? '' : 'note', hasSplit ? '' : 'split', 'exclude'].filter(Boolean).join(', ');
-      return `${shown}<button class="more" data-act="openMore" aria-expanded="false"><span>More options</span><small>${esc(left.charAt(0).toUpperCase() + left.slice(1))} &#9662;</small></button>`;
-    }
-    return `${shown}<div class="more-box">
-      ${hasNote ? '' : noteBox(p)}
-      ${hasSplit ? '' : splitBox(p)}
-      <button class="quiet danger-text" data-act="excludePick">Exclude this purchase</button>
+  function budgetEditor(state) {
+    const e = state.editor;
+    const name = L.monthLabel(state.month).split(' ')[0];
+    const back = e.back === null || e.back === undefined ? '' : L.money(e.back, { whole: true });
+    const grey = e.running ? `Month ${e.running.month} of ${e.months}, then back to ${back}` : `then back to ${back}`;
+    return `${backHeader(e.category)}<form class="page-body editor" data-form="saveBudget">
+      <label class="field big-field">Monthly budget <span class="money-in">$<input name="amount" inputmode="decimal" value="${esc(e.amount)}"></span></label>
+      <div class="switch-row"><span>Temporary</span>
+        <button type="button" class="switch${e.temp ? ' on' : ''}" role="switch" aria-checked="${e.temp}" data-act="toggleTemp" aria-label="Temporary"><i></i></button></div>
+      <div class="slide${e.temp ? ' open' : ''}" aria-hidden="${!e.temp}">
+        <div class="stepper"><span>for</span>
+          <button type="button" data-act="tempMonths" data-step="-1" aria-label="Fewer months">&minus;</button>
+          <b>${esc(e.months)}</b>
+          <button type="button" data-act="tempMonths" data-step="1" aria-label="More months">+</button>
+          <span>${e.months === 1 ? 'month' : 'months'}</span></div>
+        <p class="grey">${esc(grey)}</p>
+      </div>
+      ${tickLine(`<input type="checkbox" name="counts"${e.counts ? ' checked' : ''}>`, 'Counts toward monthly budget')}
+      <p class="sub">This changes ${esc(name)} and the months after it. Past months keep their own budget, and you can see them in Budget history.</p>
+      ${e.error ? `<p class="error">${esc(e.error)}</p>` : ''}
+      <div class="buttons"><button type="button" data-act="back">Cancel</button><button class="primary">Save</button></div>
+    </form>`;
+  }
+
+  /* ---------------- store rule ---------------- */
+
+  const STORE_LEVELS = [
+    ['often', 'Often', (c) => 'I\u2019ll ask you to pick a category each time.'],
+    ['sometimes', 'Sometimes', (c) => `I\u2019ll put it in ${c} and mark it for you to confirm.`],
+    ['never', 'Never', (c) => `I\u2019ll always put it in ${c}.`],
+  ];
+
+  /** A store's rule: its usual category and "Mixed purchases here?" with his three answers. */
+  function storeRulePage(state) {
+    const r = state.storeRule;
+    const cat = r.category || 'its usual category';
+    return `${backHeader(r.store)}<div class="page-body">
+      <p class="sub">Store rule. ${r.count ? esc(plural(r.count, 'purchase')) + ' this month.' : ''}</p>
+      <div class="row static">Usual category <b>${esc(r.category || 'None yet')}</b></div>
+      <fieldset class="choices levels"><legend>Mixed purchases here?</legend>
+        ${STORE_LEVELS.map(([id, label, text]) => tickLine(`<input type="radio" name="level" value="${id}" data-act="storeLevel"${r.level === id ? ' checked' : ''}${id !== 'often' && !r.category ? ' disabled' : ''}>`,
+          `<b>${marker(id === 'often' ? 'cat' : id === 'sometimes' ? 'confirm' : '')}${esc(label)}</b> <span class="sub">${esc(text(cat))}</span>`, 'radio')).join('')}
+      </fieldset>
+      <p class="sub">Lists show this store as ${esc(r.level === 'often' ? 'Mixed: often' : r.level === 'sometimes' ? 'Mixed: sometimes' : (r.category || 'its category') + ', no marker')}. The change applies to new purchases from ${esc(r.store)}.</p>
     </div>`;
+  }
+
+  /* ---------------- the category picker ---------------- */
+
+  /** The popup for sorting a whole store at once (from Settings, Store Key). */
+  function picker(state) {
+    const p = state.picker;
+    const info = p.info || { store: p.title, known: false, ask: false, suggest: '', allowed: [] };
+    return sheet({
+      label: 'Pick a category', close: 'closePicker', title: p.title, sub: p.subtitle,
+      body: `${categoryChoices(p, info)}
+        ${p.error ? `<p class="error">${esc(p.error)}</p>` : ''}
+        <div class="buttons"><button data-act="closePicker">Cancel</button><button class="primary" data-act="savePick">Save</button></div>`,
+    });
   }
 
   function noteBox(p) {
@@ -343,11 +519,13 @@
 
   function reviewScreen(state) {
     const rows = state.review;
-    const top = '<header class="plain"><button data-act="tab" data-tab="budgets" class="back">&#8249; Budgets</button><h1>Emails to look at</h1></header>';
+    const top = backHeader('Emails to check');
     if (!rows) return top + (state.loading ? '<p class="empty">Loading...</p>' : '<p class="center"><button data-act="loadReview">Load</button></p>');
     if (!rows.length) return top + '<p class="empty">Nothing waiting. Every card alert email was read.</p>';
     const cats = state.data ? state.data.categories : [];
-    return top + rows.map((r) => {
+    const only = state.reviewId ? rows.filter((r) => r.id === state.reviewId) : rows;
+    if (!only.length) return top + '<p class="empty">This email was already handled.</p>';
+    return top + only.map((r) => {
       const open = state.reviewOpen && state.reviewOpen.id === r.id ? state.reviewOpen.form : '';
       let form = '';
       if (open === 'ignore') {
@@ -379,7 +557,7 @@
 
   // Settings rows, in groups. A new row goes in the group it belongs to.
   const SETTINGS_GROUPS = [
-    ['Budget', [['budgetsEdit', 'Categories and monthly amounts'], ['colors', 'Colors'], ['monthStart', 'Day each month starts']]],
+    ['Budget', [['budgetsEdit', 'Categories and starting amounts'], ['history', 'Budget history'], ['colors', 'Colors'], ['monthStart', 'Day each month starts'], ['catchUp', 'Catch up limit']]],
     ['Sorting rules', [['storeKey', 'Store Key'], ['keywords', 'Keywords'], ['ignore', 'Ignore List']]],
     ['Data', [['cardFile', 'Import a card activity file']]],
     ['Account', [['account', 'Signed in']]],
@@ -389,11 +567,11 @@
   function settingsScreen(state) {
     const sub = state.settingsPage;
     if (!sub) {
-      return `<header class="plain"><h1>Settings</h1></header>
+      return `${backHeader('Settings')}
         ${SETTINGS_GROUPS.map(([group, rows]) => `<section class="list group"><h2>${esc(group)}</h2>${rows.map(([id, label]) => `<button class="row" data-act="settingsPage" data-page="${id}">${esc(id === 'account' ? 'Signed in as ' + ((state.config && (state.config.clientId ? state.config.email : state.config.name)) || '') : label)} <span>&#8250;</span></button>`).join('')}</section>`).join('')}
         <p class="foot">Family Budget ${esc(state.version || '')}</p>`;
     }
-    const top = (title) => `<header class="plain"><button data-act="settingsPage" data-page="" class="back">&#8249; Settings</button><h1>${esc(title)}</h1></header>`;
+    const top = (title) => backHeader(title);
     const label = (SETTINGS.find((s) => s[0] === sub) || [sub, sub])[1];
     switch (sub) {
       case 'account': return top('Signed in') + accountScreen(state);
@@ -404,8 +582,36 @@
       case 'keywords': return top(label) + keywords(state);
       case 'ignore': return top(label) + ignoreList(state);
       case 'cardFile': return top(label) + cardFile(state);
+      case 'history': return top(label) + historyPage(state);
+      case 'catchUp': return top(label) + catchUpPage(state);
       default: return top(label);
     }
+  }
+
+  /** Every budget change, newest first. A row is only written when a budget changes. */
+  function historyPage(state) {
+    const rows = state.history;
+    if (!rows) return state.loading ? '<p class="empty">Loading...</p>' : '<p class="empty">Loading...</p>';
+    if (!rows.length) return '<p class="empty">No changes yet. Every budget is its starting amount from the Categories page.</p>';
+    const sorted = rows.slice().sort((a, b) => (a.starts < b.starts ? 1 : a.starts > b.starts ? -1 : a.category.localeCompare(b.category)));
+    return `<p class="sub">Each change holds from its month on. A Temporary one ends after its months.</p>
+      <section class="list">${sorted.map((h) => `<div class="row static"><span><b>${esc(h.category)}</b> ${esc(L.money(h.amount, { whole: true }))}</span>
+        <span class="sub">from ${esc(L.monthLabel(h.starts))}${h.months ? `, Temporary for ${esc(plural(h.months, 'month'))}` : ''}</span></div>`).join('')}</section>`;
+  }
+
+  /** How many waiting purchases in a month make Needs attention offer the catch up shortcuts. */
+  function catchUpPage(state) {
+    const n = state.catchUpLimit || 30;
+    return `<p class="sub">When more than this many purchases need sorting in a month, tapping Needs attention offers a rough sort or totals by store first.</p>
+      ${limitStepper(n)}`;
+  }
+
+  function limitStepper(n) {
+    return `<div class="stepper limit"><span>Ask me when more than</span>
+      <button type="button" data-act="catchUpLimit" data-step="-5" aria-label="Lower the limit">&minus;</button>
+      <b>${esc(n)}</b>
+      <button type="button" data-act="catchUpLimit" data-step="5" aria-label="Raise the limit">+</button>
+      <span>purchases need sorting in a month.</span></div>`;
   }
 
   /**
@@ -605,7 +811,7 @@
 
   /**
    * The one frame every bottom popup uses. The close button stays at the top
-   * left while the popup scrolls, and a swipe down closes it too (app.js wires
+   * right while the popup scrolls, and a swipe down closes it too (app.js wires
    * the swipe from data-close). Closing is the same as Cancel: nothing is saved.
    */
   /**
@@ -623,8 +829,8 @@
     const tag = o.form ? 'form' : 'div';
     return `<div class="sheet" role="dialog" aria-label="${esc(o.label)}" data-close="${esc(o.close)}">
       <${tag} class="sheet-body"${o.form ? ` data-form="${esc(o.form)}"` : ''}>
-        <header class="sheet-top"><button type="button" class="x" data-act="${esc(o.close)}" aria-label="Close">&#10005;</button>
-          <div class="sheet-title"><b>${esc(o.title)}</b>${o.sub ? `<span>${esc(o.sub)}</span>` : ''}</div></header>
+        <header class="sheet-top"><div class="sheet-title"><b>${esc(o.title)}</b>${o.sub ? `<span>${esc(o.sub)}</span>` : ''}</div>
+          <button type="button" class="x" data-act="${esc(o.close)}" aria-label="Close">&#10005;</button></header>
         ${o.body}
       </${tag}></div>`;
   }
@@ -671,6 +877,16 @@
         ${d.more ? `<p class="sub">And ${esc(plural(d.more, 'older one'))}.</p>` : ''}
         <div class="buttons"><button class="primary" data-act="closeDialog">OK</button></div>`);
     }
+    if (d.kind === 'catchUp') {
+      const name = L.monthLabel(d.month).split(' ')[0];
+      return frame('Catch up', `${name} has ${d.count} purchases to sort`, `
+        <p class="sub">That's more than your catch up limit. How do you want to handle it?</p>
+        <button class="choice-btn" data-act="catchUp" data-mode="rough"><b>Rough sort</b><span>Groups them by what the store name tells me: Stores, Eating out, Gas, Misc / unknown.</span></button>
+        <button class="choice-btn" data-act="catchUp" data-mode="store"><b>Show totals by store</b><span>Nothing gets sorted. You see what you spent at each store.</span></button>
+        <button class="choice-btn plain" data-act="catchUp" data-mode="hand"><b>No, sort by hand</b></button>
+        ${limitStepper(d.limit)}
+        <p class="sub">You can also change this in Settings.</p>`);
+    }
     if (d.kind === 'confirm') {
       return frame(d.title, d.title, `<p>${esc(d.text)}</p>
         <div class="buttons"><button data-act="closeDialog">Cancel</button><button class="${d.danger ? 'danger' : 'primary'}" data-act="confirmDialog">${esc(d.ok)}</button></div>`);
@@ -683,7 +899,7 @@
     return `<div class="toast" role="alert" data-close="closeToast"><button type="button" class="x" data-act="closeToast" aria-label="Close">&#10005;</button><span>${esc(text)}</span></div>`;
   }
 
-  const api = { page, esc, ordinal, TABS, SETTINGS };
+  const api = { page, esc, ordinal, TABS, SETTINGS, STORE_LEVELS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.BudgetViews = api;
 })(typeof self !== 'undefined' ? self : this);

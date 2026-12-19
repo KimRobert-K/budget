@@ -17,7 +17,7 @@
   const L = root.BudgetLogic;
   const V = root.BudgetViews;
   const A = root.BudgetApi;
-  const VERSION = '0.2.1';
+  const VERSION = '0.3.0';
   const CONFIG_KEY = 'budget.config';
   const START_KEY = 'budget.startDay';
   const MONTH_PREFIX = 'budget.month.';
@@ -64,7 +64,8 @@
       startDay,
       month: L.periodKey(today, startDay),
       data: null, loading: false, banner: null, toast: null, segment: null, busy: false, slow: false,
-      filter: '', sortView: 'one', unsorted: null,
+      filters: Object.assign({}, L.NO_FILTERS), unsorted: null,
+      page: '', trail: [], editor: null, storeRule: null, reviewId: null, history: null, catchUpLimit: null,
       review: null, reviewCount: 0, reviewOpen: null, ignoreActions: null,
       settingsPage: '', formError: '',
       budgetDraft: null, storeKey: null, storeEdit: null, storeSearch: '', keywords: null, ignore: null, cardFile: null,
@@ -176,37 +177,153 @@
     async function refreshAfterChange() {
       await loadMonth();
       if (state.unsorted) state.unsorted = await api.call('unsorted');
+      if (state.reviewCount || state.review) await loadReview();
     }
 
     /* ---------------- taps ---------------- */
 
     const actions = {
-      tab(el) {
-        state.tab = el.dataset.tab;
-        state.picker = null;
-        if (state.tab === 'settings') state.settingsPage = '';
-        if (state.tab === 'purchases' && el.dataset.keepFilter !== '1') state.filter = state.filter || '';
-        if (state.tab === 'review') return work(loadReview);
-        if (state.tab === 'sort' && state.sortView === 'stores' && !state.unsorted) return work(async () => { state.unsorted = await api.call('unsorted'); });
-        render();
-      },
+      // Budgets or Purchases along the top. A main page starts fresh: no trail to go back along.
+      tab(el) { showTab(el.dataset.tab); },
       month(el) {
         state.month = L.shiftMonth(state.month, Number(el.dataset.step));
         return work(loadMonth, { spinner: false });
       },
       refresh() { return work(loadEverything); }, // "Try again" after a failed load
-      filter(el) { state.filter = el.dataset.category; state.tab = 'purchases'; render(); },
-      sortView(el) {
-        state.sortView = el.dataset.view;
-        if (state.sortView === 'stores') return work(async () => { state.unsorted = await api.call('unsorted'); });
+      /**
+       * The one doorway into Purchases with filters set. data-attention,
+       * data-category, data-store and data-tag say which; data-keep="1" adds to
+       * the filters already showing instead of starting over.
+       */
+      filter(el) {
+        const ds = el.dataset;
+        const next = ds.keep === '1' ? Object.assign({}, state.filters) : Object.assign({}, L.NO_FILTERS);
+        ['attention', 'category', 'store', 'tag'].forEach((k) => { if (ds[k] !== undefined) next[k] = ds[k]; });
+        if (ds.keep === '1' && state.tab === 'purchases' && !state.page) { state.filters = L.cleanFilters(next); return render(); }
+        go(() => { state.tab = 'purchases'; state.filters = L.cleanFilters(next); });
+      },
+      dropFilter(el) {
+        state.filters = Object.assign({}, state.filters, { [el.dataset.key]: '' });
         render();
       },
-      loadUnsorted() { return work(async () => { state.unsorted = await api.call('unsorted'); }); },
+      // A pill on a purchase card opens Purchases with just that filter.
+      tagFilter(el) {
+        const next = Object.assign({}, L.NO_FILTERS);
+        if (el.dataset.key !== 'month') next[el.dataset.key] = el.dataset.value || '';
+        go(() => { state.picker = null; state.tab = 'purchases'; state.filters = next; });
+      },
+      // Needs attention on Budgets: the list, or the catch up popup when more wait than the limit.
+      attention() {
+        const d = state.data;
+        const waiting = d && d.attention ? d.attention.needCategory : 0;
+        const limit = (d && d.catchUpLimit) || 30;
+        if (d && !d.history && waiting > limit) {
+          state.dialog = { kind: 'catchUp', month: state.month, count: waiting, limit };
+          return render();
+        }
+        go(() => { state.tab = 'purchases'; state.filters = Object.assign({}, L.NO_FILTERS, { attention: 'all' }); });
+      },
+      catchUp(el) {
+        const mode = el.dataset.mode;
+        const month = state.dialog && state.dialog.month || state.month;
+        state.dialog = null;
+        if (mode === 'hand') {
+          return go(() => { state.tab = 'purchases'; state.filters = Object.assign({}, L.NO_FILTERS, { attention: 'cat' }); });
+        }
+        return work(async () => {
+          const r = await api.call('catchUp', { month, mode });
+          state.toast = mode === 'rough' ? 'Rough sorted ' + r.tagged + (r.tagged === 1 ? ' purchase.' : ' purchases.') : 'Showing totals by store.';
+          state.tab = 'budgets';
+          await loadMonth();
+        });
+      },
+      undoCatchUp() {
+        const name = L.monthLabel(state.month).split(' ')[0];
+        confirm('Undo the shortcut for ' + name + '?', 'Its purchases go back to needing a category. Any you sorted by hand keep their category.', 'Undo it', false, () => work(async () => {
+          await api.call('undoCatchUp', { month: state.month });
+          state.toast = name + ' is back to sorting by hand.';
+          await loadMonth();
+        }));
+      },
+      catchUpLimit(el) {
+        const now = state.dialog && state.dialog.kind === 'catchUp' ? state.dialog.limit : (state.catchUpLimit || (state.data && state.data.catchUpLimit) || 30);
+        const limit = Math.max(5, Math.min(500, now + Number(el.dataset.step)));
+        return work(async () => {
+          const r = await api.call('setCatchUpLimit', { limit });
+          state.catchUpLimit = r.catchUpLimit;
+          if (state.data) state.data.catchUpLimit = r.catchUpLimit;
+          if (state.dialog && state.dialog.kind === 'catchUp') state.dialog.limit = r.catchUpLimit;
+        }, { spinner: false });
+      },
+      // Looks right: the purchase stays in its category and the green check goes.
+      confirm(el) {
+        const id = el.dataset.id;
+        return work(async () => {
+          await api.call('confirm', { ids: [id] });
+          if (state.picker && state.picker.id === id) state.picker = null;
+          state.toast = 'Confirmed.';
+          await loadMonth();
+        });
+      },
+      openSettings() { go(() => { state.page = 'settings'; state.settingsPage = ''; }); },
+      openBudget(el) {
+        const d = state.data;
+        const b = d.budgets.concat(d.separate || []).find((x) => x.category === el.dataset.category);
+        if (!b) return;
+        const t = b.temp;
+        go(() => {
+          state.page = 'budget';
+          state.editor = {
+            category: b.category, amount: b.budget === null ? '' : String(b.budget), counts: b.counts !== false,
+            temp: !!t, months: t ? t.of : 1, running: t ? { month: t.month, starts: t.starts } : null,
+            back: t ? t.back : b.budget, startAmount: b.budget, error: '',
+          };
+        });
+      },
+      toggleTemp() {
+        syncEditor();
+        const e = state.editor;
+        e.temp = !e.temp;
+        if (e.temp && !e.running) e.months = 1;
+        if (!e.temp && e.running) e.amount = e.back === null ? '' : String(e.back);
+        render();
+      },
+      tempMonths(el) {
+        syncEditor();
+        const e = state.editor;
+        const low = e.running ? e.running.month : 1;
+        e.months = Math.max(low, Math.min(24, e.months + Number(el.dataset.step)));
+        render();
+      },
+      openStore() {
+        const p = state.picker;
+        if (!p || !p.info || !p.info.known) return;
+        const count = state.data.transactions.filter((t) => L.storeOf(t) === p.info.store).length;
+        go(() => { state.page = 'store'; state.storeRule = { store: p.info.store, category: p.info.suggest || p.current || '', level: p.info.level || 'never', count }; });
+      },
+      storeLevel(el) {
+        const r = state.storeRule;
+        const level = el.value;
+        return work(async () => {
+          await api.call('setStoreLevel', { store: r.store, level });
+          r.level = level;
+          state.toast = r.store + ': ' + (level === 'often' ? 'I\u2019ll ask each time.' : level === 'sometimes' ? 'I\u2019ll sort it and mark it to confirm.' : 'I\u2019ll always sort it.');
+          await loadMonth();
+          const t = state.data && state.data.transactions.find((x) => state.picker && x.id === state.picker.id);
+          if (t && state.picker) state.picker.info = t.picker;
+          state.trail.forEach((snap) => { if (snap.picker && t) snap.picker.info = t.picker; });
+        });
+      },
+      openReview(el) {
+        const id = el.dataset.id;
+        go(() => { state.page = 'review'; state.reviewId = id; });
+      },
       loadReview() { return work(loadReview); },
 
       pick(el) {
         const t = state.data.transactions.find((x) => x.id === el.dataset.id);
         if (!t) return;
+        state.trail.push(snapshot());
         const info = t.picker || { store: t.suggestion, known: false, ask: false, suggest: '', allowed: [] };
         const chosen = t.category || info.suggest || '';
         const lines = (t.split || []).map((x) => ({ amount: Math.abs(x.amount).toFixed(2), category: x.category }));
@@ -215,20 +332,10 @@
           note: t.note || '', lines, splitOpen: lines.length > 0, excluded: !!t.excluded,
           was: { note: t.note || '', split: JSON.stringify(t.split || []), excluded: !!t.excluded },
           title: t.merchant, subtitle: L.money(t.amount) + ' · ' + L.dateLabel(t.date, state.today),
+          when: L.dateLabel(t.date, state.today) + (t.time ? ' at ' + t.time : ''),
           categories: state.data.categories, chosen,
           showAll: !!(info.allowed.length && chosen && info.allowed.indexOf(chosen) < 0),
           choice: 'once', storeText: info.store, ticked: info.allowed.length ? info.allowed.slice() : (chosen ? [chosen] : []), error: '',
-        };
-        render();
-      },
-      pickStore(el) {
-        const g = state.unsorted.stores[Number(el.dataset.index)];
-        const info = g.picker;
-        state.picker = {
-          mode: 'store', group: g, info, current: '',
-          title: g.match, subtitle: g.count + (g.count === 1 ? ' purchase, ' : ' purchases, ') + L.money(g.total),
-          categories: state.unsorted.categories, chosen: info.suggest || '',
-          showAll: false, choice: 'once', storeText: info.store, ticked: info.allowed.length ? info.allowed.slice() : (info.suggest ? [info.suggest] : []), error: '',
         };
         render();
       },
@@ -250,7 +357,7 @@
         state.segment = state.segment === i ? null : i;
         render();
       },
-      closePicker() { state.picker = null; render(); },
+      closePicker() { if (state.picker && state.picker.mode === 'purchase') return back(); state.picker = null; render(); },
       closeToast() { render(); }, // the click handler has already cleared it
       savePick() {
         syncPicker();
@@ -280,10 +387,12 @@
           await api.call('reviewDone', { id: el.dataset.id });
           state.toast = 'Cleared. The email is still in Gmail.';
           await loadReview();
+          if (state.page === 'review') back();
         });
       },
 
       settingsPage(el) {
+        state.trail.push(snapshot());
         state.settingsPage = el.dataset.page;
         state.formError = '';
         state.banner = state.banner && state.banner.kind === 'offline' ? state.banner : null;
@@ -294,6 +403,8 @@
           keywords: async () => { state.keywords = (await api.call('keywords')).rows; },
           ignore: async () => { state.ignore = await api.call('ignoreList'); },
           monthStart: async () => { state.startDay = (await api.call('settings')).monthStartDay; write(START_KEY, state.startDay); },
+          history: async () => { state.history = null; render(); state.history = (await api.call('budgetHistory')).rows; },
+          catchUp: async () => { state.catchUpLimit = (await api.call('settings')).catchUpLimit; },
         };
         if (loaders[state.settingsPage]) return work(loaders[state.settingsPage]);
         render();
@@ -350,6 +461,7 @@
         });
       },
       sync() { return work(lookForNew); },
+      back() { back(); },
       signOut() {
         const again = usesGoogle(state.config) ? 'it needs Sign in with Google again' : 'it needs the name and password again';
         confirm('Sign out of this phone?', 'The saved months are removed from this phone, and ' + again + '. Nothing in the Sheet changes.', 'Sign out', true, () => work(async () => {
@@ -362,8 +474,9 @@
       showPurchase(el) {
         const id = el.dataset.id, date = el.dataset.date;
         state.dialog = null;
+        state.trail = []; state.picker = null; state.page = '';
         state.tab = 'purchases';
-        state.filter = '';
+        state.filters = Object.assign({}, L.NO_FILTERS);
         state.highlight = id;
         const key = date ? L.periodKey(date, state.startDay) : state.month;
         if (key !== state.month || !state.data) { state.month = key; return work(loadMonth, { spinner: false }); }
@@ -386,6 +499,50 @@
       confirmDialog() { const d = state.dialog; state.dialog = null; render(); return d.onOk(); },
     };
 
+    /* ---------------- going in and coming back ---------------- */
+
+    /**
+     * The one back system. Every screen you tap into (a filtered Purchases
+     * list, a purchase card, the budget editor, a store rule, Settings) saves
+     * where you were first, and Back puts it back. Tapping Budgets or
+     * Purchases at the top starts fresh.
+     */
+    function snapshot() {
+      return {
+        tab: state.tab, filters: Object.assign({}, state.filters), page: state.page, settingsPage: state.settingsPage,
+        editor: state.editor, storeRule: state.storeRule, reviewId: state.reviewId, picker: state.picker,
+      };
+    }
+    function go(change) {
+      state.trail.push(snapshot());
+      state.dialog = null;
+      change();
+      render();
+    }
+    function back(quiet) {
+      const snap = state.trail.pop();
+      if (!snap) {
+        state.picker = null; state.page = ''; state.editor = null; state.storeRule = null;
+      } else {
+        Object.assign(state, snap);
+      }
+      if (!quiet) render();
+    }
+    function showTab(tab) {
+      state.trail = [];
+      state.picker = null; state.page = ''; state.editor = null; state.storeRule = null; state.reviewId = null;
+      state.filters = Object.assign({}, L.NO_FILTERS);
+      state.tab = tab === 'purchases' ? 'purchases' : 'budgets';
+      render();
+    }
+    function syncEditor() {
+      const e = state.editor;
+      const form = app.querySelector('form[data-form="saveBudget"]');
+      if (!e || !form) return;
+      e.amount = form.querySelector('[name="amount"]').value.trim();
+      e.counts = form.querySelector('[name="counts"]').checked;
+    }
+
     function confirm(title, text, ok, danger, onOk) {
       state.dialog = { kind: 'confirm', title, text, ok, danger, onOk };
       render();
@@ -402,7 +559,7 @@
     }
 
     function pickToast(p, also) {
-      if (p.chosen === '') return 'Category cleared. It is waiting in To sort again.';
+      if (p.chosen === '') return 'Category cleared. It needs a category again.';
       let s = 'Saved as ' + p.chosen + '.';
       if (p.choice === 'always') s += ' ' + p.storeText + ' will always go there' + (also ? ', and ' + also + ' more waiting ' + (also === 1 ? 'purchase was' : 'purchases were') + ' sorted.' : '.');
       if (p.choice === 'ask') s += ' The app will ask each time for ' + p.storeText + '.';
@@ -465,6 +622,7 @@
     }
 
     function afterPick() {
+      if (state.picker && state.picker.mode === 'purchase') back(true);
       state.picker = null;
       if (state.dialog && state.dialog.kind === 'sorted') state.toast = null; // the list says it
     }
@@ -519,7 +677,7 @@
       else state.config = c.url ? { url: c.url, name: c.name || '' } : null;
       write(CONFIG_KEY, state.config);
       api = null; state.data = null; state.review = null; state.reviewCount = 0; state.unsorted = null;
-      state.picker = null; state.dialog = null;
+      state.picker = null; state.dialog = null; state.page = ''; state.trail = []; state.editor = null; state.storeRule = null;
       state.tab = 'budgets'; state.settingsPage = ''; state.banner = null;
     }
 
@@ -532,6 +690,22 @@
     /* ---------------- forms ---------------- */
 
     const forms = {
+      // The budget editor's Save: one Budget History change from the month on screen.
+      saveBudget(form) {
+        syncEditor();
+        const e = state.editor;
+        e.error = '';
+        const amount = L.parseMoney ? L.parseMoney(String(e.amount)) : Number(String(e.amount).replace(/[$,]/g, ''));
+        if (amount === null || !isFinite(amount) || amount < 0) { e.error = 'Type a budget of 0 or more.'; return render(); }
+        const body = { category: e.category, month: state.month, amount, counts: e.counts };
+        if (e.temp) { body.months = e.months; if (e.running) body.starts = e.running.starts; }
+        return work(async () => {
+          await api.call('setBudget', body);
+          state.toast = e.temp ? e.category + ' is ' + L.money(amount, { whole: true }) + ' for ' + e.months + (e.months === 1 ? ' month.' : ' months.') : e.category + ' is ' + L.money(amount, { whole: true }) + ' from ' + L.monthLabel(state.month) + ' on.';
+          back();
+          await loadMonth();
+        }).then(() => { if (state.editor && state.page === 'budget' && state.toast && !/^.+ is /.test(state.toast)) { state.editor.error = state.toast; state.toast = null; render(); } });
+      },
       signIn(form) {
         let url = state.config && state.config.url;
         if (!url) {
@@ -651,6 +825,7 @@
           state.reviewOpen = null;
           state.toast = 'Rule saved. ' + r.handled + (r.handled === 1 ? ' email' : ' emails') + ' handled.';
           await loadReview();
+          if (state.page === 'review') back();
         });
       },
       reviewAdd(form) {
@@ -662,6 +837,8 @@
           state.reviewOpen = null;
           state.toast = 'Added. The email moved to Budget/Missed alert in Gmail.';
           await loadReview();
+          if (state.page === 'review') back();
+          await loadMonth();
           await loadMonth();
         });
       },
@@ -834,7 +1011,7 @@
       const act = el.dataset && el.dataset.act;
       if (!act) return;
       state.toast = null;
-      if (act === 'filterSelect') { state.filter = el.value; render(); }
+      if (act === 'storeLevel') { actions.storeLevel(el); }
       else if (act === 'choice') { syncPicker(); state.picker.choice = el.value; if (el.value === 'ask' && state.picker.chosen && state.picker.ticked.indexOf(state.picker.chosen) < 0) state.picker.ticked.push(state.picker.chosen); render(); }
       else if (act === 'alwaysBox') { state.picker.choice = el.checked ? 'always' : 'once'; }
       else if (act === 'tick') {
@@ -937,6 +1114,28 @@
         s.moving.style.transform = '';
       }
     });
+    /*
+     * Swipe sideways between Budgets and Purchases, on those two pages only.
+     * It needs a clear sideways move (70px, at least twice as far across as
+     * down), so scrolling the list never changes pages. Nothing scrolls sideways.
+     */
+    let pageSwipe = null;
+    doc.addEventListener('touchstart', (e) => {
+      const onMain = !state.page && !state.picker && !state.dialog && api && e.touches && e.touches.length === 1;
+      const inside = e.target && e.target.closest && e.target.closest('.tab-body, .top');
+      pageSwipe = onMain && inside && !e.target.closest('[data-close], input, select, textarea') ? { x: e.touches[0].clientX, y: e.touches[0].clientY, dx: 0, dy: 0 } : null;
+    }, { passive: true });
+    doc.addEventListener('touchmove', (e) => {
+      if (!pageSwipe || !e.touches) return;
+      pageSwipe.dx = e.touches[0].clientX - pageSwipe.x;
+      pageSwipe.dy = e.touches[0].clientY - pageSwipe.y;
+    }, { passive: true });
+    doc.addEventListener('touchend', () => {
+      const s = pageSwipe; pageSwipe = null;
+      const to = s ? L.pageSwipe(state.tab, s.dx, s.dy) : null;
+      if (to) showTab(to);
+    });
+
     // The notice fades after 6 seconds; once it has, it stays gone instead of coming back on the next screen change.
     doc.addEventListener('animationend', (e) => {
       if (e.target && e.target.classList && e.target.classList.contains('toast')) state.toast = null;

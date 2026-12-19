@@ -9,13 +9,14 @@
 
   // Requests that only read. A read that fails on the network is tried once more
   // (not one that ran past the 15 second wait, so the wait stays 15 seconds).
-  const READS = ['ping', 'status', 'month', 'budgets', 'unsorted', 'storeKey', 'keywords', 'settings', 'review', 'ignoreList'];
+  const READS = ['ping', 'status', 'month', 'budgets', 'unsorted', 'storeKey', 'keywords', 'settings', 'review', 'ignoreList', 'budgetHistory'];
   // Requests that change something. These are never tried twice by themselves,
   // since a second try of reviewAdd or importRows could add a purchase twice.
   const WRITES = [
     'setCategory', 'savePurchase', 'setColors', 'assignStore', 'setAllowed', 'saveKeyword', 'deleteKeyword', 'deleteStore',
     'setMonthStart', 'saveBudgets', 'importRows', 'sync', 'reviewDone', 'reviewIgnore', 'reviewAdd',
     'saveIgnore', 'deleteIgnore', 'signOut',
+    'setBudget', 'setStoreLevel', 'confirm', 'catchUp', 'undoCatchUp', 'setCatchUpLimit',
   ];
 
   const MESSAGES = {
